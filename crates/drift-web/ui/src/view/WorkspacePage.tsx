@@ -2,7 +2,7 @@ import { Button, Notice, PageAction, Section, WorkspaceShell } from "./Workspace
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PlanItem, ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
-import { groupDelegationsBySession, withLiveDelegations } from "../diff/session-tables";
+import { groupDelegationsBySession, mergeDelegationGroups, withLiveDelegations } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsLifecyclePanel, type DelegationRecord, type DelegationStatus } from "./DelegationsLifecyclePanel";
@@ -225,7 +225,9 @@ export function WorkspacePage(props: Props) {
   const scanHistory = async () => {
     if (!props.getHistory) return;
     const token = ++scan.current;
-    const ids = app.sessions.filter(s => !app.open[s.id]).map(s => s.id);
+    // An open session is read from what is loaded, unless only the end of its history is:
+    // the calls before that are known to the server alone.
+    const ids = app.sessions.filter(s => !app.open[s.id] || app.open[s.id]?.history?.hasMore).map(s => s.id);
     setScanning(true);
     setHistory([]);
     let count = 0;
@@ -243,8 +245,8 @@ export function WorkspacePage(props: Props) {
   };
   const delegations = useMemo(() => {
     const visible = new Set(app.sessions.map(s => s.id));
-    return withLiveDelegations([...groupDelegationsBySession(Object.values(app.open)),
-      ...history.filter(g => visible.has(g.sessionId) && !app.open[g.sessionId])], app.sessions);
+    const scanned = history.filter(g => visible.has(g.sessionId) && (!app.open[g.sessionId] || app.open[g.sessionId]?.history?.hasMore));
+    return withLiveDelegations(mergeDelegationGroups(groupDelegationsBySession(Object.values(app.open)), scanned), app.sessions);
   }, [app.open, app.sessions, history]);
   const delegationCount = delegations.reduce((n, group) => n + group.delegations.length, 0);
   // Delegations are reached from the Delegations page, not the session lists.

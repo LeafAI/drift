@@ -200,6 +200,37 @@ export function groupDelegationsBySession(
  * "completes" once the work has started, so without live state it is unknown.
  * Delegations whose parent transcript is not loaded get a row from the list.
  */
+/**
+ * The delegations found in what is loaded of each open session, together with the ones a
+ * scan of the saved histories found.
+ *
+ * An open session may hold only the end of its history, so a scan can know calls the page
+ * does not; the page in turn knows the newest calls, their prompts and their live state. For
+ * a session in both, the rows are joined by call id: the scan's order (the whole history's)
+ * first, the loaded row's details where both have one, then loaded rows the scan had not seen.
+ */
+export function mergeDelegationGroups(
+  loaded: readonly SessionDelegationGroup[],
+  scanned: readonly SessionDelegationGroup[],
+): SessionDelegationGroup[] {
+  const scannedBySession = new Map(scanned.map(group => [group.sessionId, group] as const));
+  const out: SessionDelegationGroup[] = loaded.map(group => {
+    const saved = scannedBySession.get(group.sessionId);
+    if (!saved) return group;
+    const live = new Map(group.delegations.map(row => [row.id, row] as const));
+    const known = new Set(saved.delegations.map(row => row.id));
+    return {
+      ...group,
+      delegations: [
+        ...saved.delegations.map(row => live.get(row.id) ?? row),
+        ...group.delegations.filter(row => !known.has(row.id)),
+      ],
+    };
+  });
+  const shown = new Set(loaded.map(group => group.sessionId));
+  return [...out, ...scanned.filter(group => !shown.has(group.sessionId))];
+}
+
 export function withLiveDelegations(
   groups: readonly SessionDelegationGroup[],
   sessions: readonly SessionSummary[],

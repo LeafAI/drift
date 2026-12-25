@@ -10,6 +10,8 @@ import type { ThinkingLevel } from "../acp/client";
 
 import type {
   DiffTruncation,
+  HistoryCursor,
+  HistoryPosition,
   ModeState,
   PermissionResolved,
   SessionSummary,
@@ -52,6 +54,23 @@ export interface QueuedPrompt {
   readonly removing?: boolean;
 }
 
+/**
+ * How much of a session's history this page holds, when the server replayed
+ * only the end of it. Absent: `items` is the whole conversation.
+ */
+export interface HistoryState {
+  /** The server has messages older than anything in `items`. */
+  readonly hasMore: boolean;
+  /** Names the oldest message in `items`: what the page before it is asked for with. */
+  readonly cursor: HistoryCursor | null;
+  /** A request for the page before is in flight. */
+  readonly loading: boolean;
+  /** The last such request failed. Nothing is retried until the user asks. */
+  readonly failed?: boolean;
+  /** Numbers the keys of items put in front, which must not collide with `nextKey`'s. */
+  readonly nextKey: number;
+}
+
 export interface SessionState {
   readonly id: string;
   readonly title: string;
@@ -67,6 +86,7 @@ export interface SessionState {
   readonly pending?: number;
   readonly queued?: readonly QueuedPrompt[];
   readonly thinkingLevel?: ThinkingLevel | null;
+  readonly history?: HistoryState;
   readonly nextKey: number;
 }
 
@@ -267,6 +287,129 @@ export function beginReplay(app: AppState, id: string, activate = true): AppStat
 export function endReplay(app: AppState, id: string): AppState {
   const s = app.open[id];
   return s ? { ...app, open: { ...app.open, [id]: { ...s, replaying: false } } } : app;
+}
+
+/** Records where the loaded part of `id`'s history starts, or (`null`) that all of it is loaded. */
+export function setHistory(app: AppState, id: string, position: HistoryPosition | null): AppState {
+  const s = app.open[id];
+  if (!s) return app;
+  if (!position) {
+    if (!s.history) return app;
+    const { history: _all, ...rest } = s;
+    return { ...app, open: { ...app.open, [id]: rest } };
+  }
+  const history: HistoryState = { ...position, loading: false, nextKey: s.history?.nextKey ?? 1 };
+  return { ...app, open: { ...app.open, [id]: { ...s, history } } };
+}
+
+/** Marks a request for older history as started, finished, or (with `failed`) given up on. */
+export function setHistoryLoading(app: AppState, id: string, loading: boolean, failed = false): AppState {
+  const s = app.open[id];
+  if (!s?.history) return app;
+  const { failed: _was, ...history } = s.history;
+  return { ...app, open: { ...app.open, [id]: { ...s, history: { ...history, loading, ...(failed && { failed }) } } } };
+}
+
+/**
+ * Puts a page of older history in front of what a session already shows.
+ *
+ * The result is what replaying the page and then everything shown would have
+ * given, so paging back to the beginning ends with the same transcript a full
+ * replay produces. The page is folded on its own, as a replay folds it, then
+ * joined on: text on either side of the seam becomes one item where a replay
+ * would have made it one, and a tool call the page also knows keeps the place
+ * the page saw it in (the earlier one) with everything learnt about it since.
+ */
+export function prependHistory(
+  app: AppState,
+  id: string,
+  updates: readonly SessionUpdate[],
+  position: HistoryPosition,
+  now: number,
+): AppState {
+  const s = app.open[id];
+  if (!s?.history) return app;
+
+  let page: SessionState = { ...newSession(id), nextKey: s.history.nextKey };
+  for (const update of updates) page = applyUpdate(page, update, now);
+
+  const shownKeys = new Map(s.items.flatMap((item) => (item.kind === "tool" ? [[item.id, item.key] as const] : [])));
+  const older = page.items.map((item): ChatItem => ({
+    ...item,
+    // A call already on screen moves, it is not a new row: it keeps its key.
+    key: (item.kind === "tool" && shownKeys.get(item.id)) || item.key.replace(`${id}:`, `${id}:h`),
+  }));
+  const tools = { ...page.tools };
+  for (const [toolId, shown] of Object.entries(s.tools)) {
+    const earlier = page.tools[toolId];
+    tools[toolId] = earlier ? laterTool(earlier, shown) : shown;
+  }
+
+  const newer = withoutTools(s.items, page.tools);
+  const history: HistoryState = { ...position, loading: false, nextKey: page.nextKey };
+  const next = { ...s, items: joinItems(older, newer), tools, history };
+  return { ...app, open: { ...app.open, [id]: next } };
+}
+
+/**
+ * What is known of a tool call from an older page and then from what was shown:
+ * the later word wins, except where it is only a default filled in for a call
+ * whose start had not been seen.
+ */
+function laterTool(earlier: ToolRecord, shown: ToolRecord): ToolRecord {
+  return {
+    ...earlier,
+    ...shown,
+    title: shown.title !== shown.id ? shown.title : earlier.title,
+    toolKind: shown.toolKind !== "other" ? shown.toolKind : earlier.toolKind,
+    status: shown.status !== "in_progress" ? shown.status : earlier.status,
+    input: shown.input ?? earlier.input,
+    output: shown.output !== undefined ? shown.output : earlier.output,
+    content: shown.content.length > 0 ? shown.content : earlier.content,
+    startedAt: earlier.startedAt,
+  };
+}
+
+function sameText(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
+  return !!a && !!b && a.kind === b.kind && a.kind !== "tool";
+}
+
+/** `a` and `b`, two pieces of one message, as the one item a replay makes of them. */
+function mergeText(a: ChatItem, b: ChatItem): ChatItem {
+  if (a.kind === "assistant" && b.kind === "assistant") {
+    return { ...b, text: a.text + b.text, thought: a.thought + b.thought };
+  }
+  return a.kind === "user" && b.kind === "user" ? { ...b, text: a.text + b.text } : b;
+}
+
+/**
+ * `items` without the rows of the tool calls in `moved`. Text on either side of
+ * a row taken out is one message that the row had split, and becomes one item
+ * again. Items that were neighbours to begin with are left as they are.
+ */
+function withoutTools(items: readonly ChatItem[], moved: Readonly<Record<string, ToolRecord>>): ChatItem[] {
+  const out: ChatItem[] = [];
+  let gap = false;
+  for (const item of items) {
+    if (item.kind === "tool" && moved[item.id]) {
+      gap = true;
+      continue;
+    }
+    const last = out[out.length - 1];
+    if (gap && last && sameText(last, item)) out[out.length - 1] = mergeText(last, item);
+    else out.push(item);
+    gap = false;
+  }
+  return out;
+}
+
+/** `older` followed by `newer`, with the two items at the seam made one if a replay would have. */
+function joinItems(older: readonly ChatItem[], newer: readonly ChatItem[]): readonly ChatItem[] {
+  const last = older[older.length - 1];
+  const first = newer[0];
+  if (!last || !first || !sameText(last, first)) return [...older, ...newer];
+  // The piece already on screen keeps its key: it is the row the reader was looking at.
+  return [...older.slice(0, -1), mergeText(last, first), ...newer.slice(1)];
 }
 
 export function applyToSession(app: AppState, id: string, update: SessionUpdate, now: number): AppState {

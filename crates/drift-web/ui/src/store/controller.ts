@@ -13,13 +13,16 @@ import { AcpClient, type ListDirResult, type PermissionRequest, type PlanItem, t
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
-import type { PermissionResolved, SessionUpdate } from "../acp/types";
+import { RpcError } from "../acp/rpc";
+import { isRecord, type PermissionResolved, type SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
   activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, setRemoving, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
+  prependHistory, setHistory, setHistoryLoading,
   openSession, removeSession, setBusy, setModes, setThinkingLevel, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
+import { t } from "../strings";
 
 export type ConnectionStatus =
   | { readonly kind: "connecting" }
@@ -102,6 +105,14 @@ export interface ControllerOptions {
 /** WebSocket close code drift uses when a login session ends (Policy). */
 export const CLOSE_SESSION_ENDED = 1008;
 const REPLAY_QUIET_MS = 250;
+/**
+ * How many messages of a session are loaded when it is opened, and per page
+ * when scrolling back. Opening a long session used to replay all of it, and
+ * every open session waited for the ones before it.
+ */
+export const HISTORY_PAGE = 32;
+/** The page size when the whole history is wanted (the Changes panel's "load all"). */
+const HISTORY_BULK_PAGE = 500;
 const NOTICE_MS = 8000;
 /** How many of our own answers to remember, to tell the user if another device's won. */
 const MAX_REMEMBERED_ANSWERS = 50;
@@ -112,6 +123,11 @@ const realClock: Clock = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
 };
+
+/** Whether an error says the message a history cursor names is no longer in the session. */
+function cursorIsGone(e: unknown): boolean {
+  return e instanceof RpcError && isRecord(e.data) && e.data.reason === "cursor_not_found";
+}
 
 export class Controller {
   readonly store: Store<UiState>;
@@ -135,6 +151,8 @@ export class Controller {
   private listRequest: Promise<void> | null = null;
   private reconnectTabs = new Set<string>();
   private loadingSessions = new Map<string, symbol>();
+  /** The request for older history in flight for each session, if any. */
+  private historyRequests = new Map<string, symbol>();
   private closingSessions = new Set<string>();
   private readonly pollIfVisible = (): void => {
     if (this.disposed || this.store.get().status.kind !== "connected") return;
@@ -185,6 +203,7 @@ export class Controller {
     this.client = null;
     this.promptCounts.clear();
     this.loadingSessions.clear();
+    this.historyRequests.clear();
     this.closingSessions.clear();
   }
 
@@ -275,8 +294,9 @@ export class Controller {
     this.set({ attachmentCapabilities: noAttachments });
     this.promptCounts.clear();
     this.loadingSessions.clear();
+    this.historyRequests.clear();
     this.closingSessions.clear();
-    this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0}]))}));
+    this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0, ...(s.history && { history: { ...s.history, loading: false } })}]))}));
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
     if (wasOpen && code === CLOSE_SESSION_ENDED) {
@@ -661,15 +681,21 @@ export class Controller {
     if (!client || this.loadingSessions.has(id) || this.closingSessions.has(id)) return;
     const token = Symbol(id);
     this.loadingSessions.set(id, token);
+    // A page of older history asked for before this load belongs to the transcript it replaces.
+    this.historyRequests.delete(id);
     const current = () => this.client === client && this.loadingSessions.get(id) === token;
+    // Loading a session that is already on screen (after a reconnect, or once a turn
+    // seen only in part has ended) must bring back everything that was showing, not
+    // just the newest page: the server is told the oldest message we had.
+    const since = this.store.get().app.open[id]?.history?.cursor ?? null;
     this.setApp(app => beginReplay(app, id, activate));
     try {
       // A continuous stream might never leave a quiet gap for the replay timer.
       const replayFirst = options?.activeOnly === true &&
         this.store.get().app.sessions.some(s => s.id === id && s.running);
-      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly, replayFirst);
+      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly, replayFirst, { limit: HISTORY_PAGE, since });
       if (!current()) return;
-      this.setApp(app => setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null));
+      this.setApp(app => setHistory(setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null), id, loaded.history ?? null));
       if (replayFirst) this.setApp(app => endReplay(app, id));
       else this.armReplayTimer(id);
       if (activate) this.set({ error: null });
@@ -682,6 +708,47 @@ export class Controller {
     } finally {
       if (current()) this.loadingSessions.delete(id);
     }
+  }
+
+  /**
+   * Fetches the page of `id`'s history before what is showing and puts it in front.
+   * Does nothing when there is nothing older, or a request is already under way.
+   * Resolves to whether there may be more to fetch after this.
+   */
+  async loadOlder(id: string, limit = HISTORY_PAGE): Promise<boolean> {
+    const client = this.client;
+    const session = this.store.get().app.open[id];
+    const history = session?.history;
+    if (!client || !session || !history?.hasMore || !history.cursor) return false;
+    if (session.replaying || this.loadingSessions.has(id) || this.historyRequests.has(id)) return false;
+    const token = Symbol(id);
+    this.historyRequests.set(id, token);
+    const current = () => this.client === client && this.historyRequests.get(id) === token;
+    this.setApp(app => setHistoryLoading(app, id, true));
+    try {
+      const page = await client.sessionHistory(id, history.cursor, limit);
+      if (!current()) return false;
+      this.setApp(app => prependHistory(app, id, page.updates, page, this.clock.now()));
+      return page.hasMore;
+    } catch (e) {
+      if (!current()) return false;
+      if (cursorIsGone(e)) {
+        // A compaction folded everything before what is showing into a summary:
+        // there is no older page any more, and asking again would not find one.
+        this.setApp(app => setHistory(app, id, { hasMore: false, cursor: null }));
+        this.addNotice(t.historyCompacted, "info");
+      } else {
+        this.setApp(app => setHistoryLoading(app, id, false, true));
+      }
+      return false;
+    } finally {
+      if (this.historyRequests.get(id) === token) this.historyRequests.delete(id);
+    }
+  }
+
+  /** Pages back until all of `id`'s history is loaded, for views that need the whole of it. */
+  async loadAllHistory(id: string): Promise<void> {
+    while (await this.loadOlder(id, HISTORY_BULK_PAGE)) { /* until the beginning, or a failure */ }
   }
 
   private cwdFor(id: string): string {

@@ -11,9 +11,12 @@ import type { ClientToolDefinition } from "../lib/tts";
 import { RpcConnection, RpcError } from "./rpc";
 import {
   isRecord,
+  parseHistoryPosition,
   parseModes,
   parseSessionList,
   parseSessionUpdate,
+  type HistoryCursor,
+  type HistoryPosition,
   type ModeState,
   type SessionSummary,
   type SessionUpdate,
@@ -87,7 +90,26 @@ function responseThinkingLevel(value: unknown): ThinkingLevel | null {
 export interface LoadedSession {
   readonly modes: ModeState | null;
   readonly thinkingLevel?: ThinkingLevel | null;
+  /** Present when the server replayed only the end of the history. */
+  readonly history?: HistoryPosition;
 }
+
+/** The part of its history a `session/load` asks for. */
+export interface HistoryRequest {
+  /** Replay only this many of the newest messages. */
+  readonly limit: number;
+  /** ...and however many more it takes to reach back to this one, which is already on screen. */
+  readonly since?: HistoryCursor | null;
+}
+
+/** One page of older history, in the order it happened. */
+export interface HistoryPage extends HistoryPosition {
+  readonly updates: readonly SessionUpdate[];
+}
+
+const HISTORY_METHOD = "_cc.leafai/session/history";
+const HISTORY_LIMIT_KEY = "cc.leafai/historyLimit";
+const HISTORY_SINCE_KEY = "cc.leafai/historySince";
 
 export interface ConfiguredProvider {
   readonly name: string;
@@ -389,6 +411,8 @@ export class AcpClient {
   private readonly rpc: RpcConnection;
   supportsQueuePromotion = false;
   supportsQueueDequeue = false;
+  /** The server can replay just the end of a session and page back through the rest. */
+  supportsHistoryPaging = false;
   attachmentCapabilities: AttachmentCapabilities = noAttachments;
 
   constructor(
@@ -428,6 +452,8 @@ export class AcpClient {
     const queue = meta["cc.leafai/sessionQueue"];
     this.supportsQueuePromotion = isRecord(queue) && queue.promote === "_cc.leafai/session/promote" && queue.progress === "_cc.leafai/session/queueProgress";
     this.supportsQueueDequeue = isRecord(queue) && queue.dequeue === "_cc.leafai/session/dequeue" && queue.progress === "_cc.leafai/session/queueProgress";
+    const history = meta["cc.leafai/sessionHistory"];
+    this.supportsHistoryPaging = isRecord(history) && history.page === HISTORY_METHOD && history.limit === HISTORY_LIMIT_KEY;
     const prompt = isRecord(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {};
     this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
@@ -470,15 +496,38 @@ export class AcpClient {
    * History normally arrives after the response. When reconnecting during
    * a live stream, request an explicit replay boundary before live updates.
    */
-  async loadSession(id: string, cwd: string, activeOnly = false, replayFirst = false): Promise<LoadedSession> {
+  async loadSession(id: string, cwd: string, activeOnly = false, replayFirst = false, history?: HistoryRequest): Promise<LoadedSession> {
+    // A server that does not page would ignore the limit and replay everything,
+    // which is still correct; the keys are sent only where they mean something.
+    const paged = history && this.supportsHistoryPaging ? history : undefined;
     const r = await this.rpc.request("session/load", {
       sessionId: id, cwd, mcpServers: [],
-      ...((activeOnly || replayFirst) && { _meta: {
+      ...((activeOnly || replayFirst || paged) && { _meta: {
         ...(activeOnly && { "cc.leafai/activeOnly": true }),
         ...(replayFirst && { "cc.leafai/replayBeforeResponse": true }),
+        ...(paged && { [HISTORY_LIMIT_KEY]: paged.limit }),
+        ...(paged?.since && { [HISTORY_SINCE_KEY]: paged.since }),
       } }),
     });
-    return { modes: isRecord(r) ? parseModes(r.modes) : null, ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
+    const position = isRecord(r) && isRecord(r._meta) ? parseHistoryPosition(r._meta.history) : null;
+    return {
+      modes: isRecord(r) ? parseModes(r.modes) : null,
+      ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}),
+      ...(position && { history: position }),
+    };
+  }
+
+  /** The page of `sessionId`'s history just before the message `before` names. */
+  async sessionHistory(sessionId: string, before: HistoryCursor, limit: number): Promise<HistoryPage> {
+    const r = await this.rpc.request(HISTORY_METHOD, { sessionId, before, limit });
+    const position = parseHistoryPosition(r);
+    if (!isRecord(r) || !position || !Array.isArray(r.updates)) throw new Error("malformed session history response");
+    const updates: SessionUpdate[] = [];
+    for (const update of r.updates) {
+      const parsed = parseSessionUpdate({ sessionId, update });
+      if (parsed) updates.push(parsed.update);
+    }
+    return { ...position, updates };
   }
 
   /** Sends a prompt and resolves when the turn ends. */

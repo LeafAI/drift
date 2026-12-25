@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { groupDelegationsBySession, withLiveDelegations } from "./session-tables";
+import { groupDelegationsBySession, mergeDelegationGroups, withLiveDelegations } from "./session-tables";
 import { newSession, type SessionState } from "../store/model";
 
 function session(id: string, title: string, records: { id: string; title: string; status: "completed" | "in_progress" | "failed"; target?: string }[]): SessionState {
@@ -65,5 +65,36 @@ describe("withLiveDelegations", () => {
     const out = withLiveDelegations([], [session("q-1", "q", "running")]);
     expect(out).toHaveLength(1);
     expect(out[0]!.delegations[0]).toMatchObject({ targetSessionId: "q-1", status: "running" });
+  });
+});
+
+describe("mergeDelegationGroups", () => {
+  const row = (id: string, extra: object = {}) => ({ id, title: "delegate", status: "completed", ...extra });
+  const group = (sessionId: string, ...delegations: ReturnType<typeof row>[]) => ({ sessionId, sessionTitle: sessionId, delegations });
+
+  test("a session open with only the end of its history gains the calls a scan found before it", () => {
+    const loaded = [group("s1", row("c3", { prompt: "newest", status: "in_progress" }))];
+    const scanned = [group("s1", row("c1"), row("c2"), row("c3", { status: "unknown" }))];
+    const merged = mergeDelegationGroups(loaded, scanned);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.delegations.map(d => d.id)).toEqual(["c1", "c2", "c3"]);
+    // What the page knows of a call is newer and fuller than what the scan read.
+    expect(merged[0]!.delegations[2]).toMatchObject({ prompt: "newest", status: "in_progress" });
+  });
+
+  test("a call made after the scan is kept, after the scanned ones", () => {
+    const merged = mergeDelegationGroups([group("s1", row("c9"))], [group("s1", row("c1"))]);
+    expect(merged[0]!.delegations.map(d => d.id)).toEqual(["c1", "c9"]);
+  });
+
+  test("sessions only one side knows are passed through, loaded ones first", () => {
+    const merged = mergeDelegationGroups([group("open", row("a"))], [group("saved", row("b"))]);
+    expect(merged.map(g => g.sessionId)).toEqual(["open", "saved"]);
+  });
+
+  test("with no scan, what is loaded is returned as it is", () => {
+    const loaded = [group("s1", row("a"))];
+    expect(mergeDelegationGroups(loaded, [])).toEqual(loaded);
+    expect(mergeDelegationGroups([], [])).toEqual([]);
   });
 });

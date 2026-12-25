@@ -161,6 +161,44 @@ export function decodeRawOutput(raw: unknown): unknown {
   }
 }
 
+// ---- history paging ---------------------------------------------------------------
+
+/**
+ * Names one message of a session: the oldest one this page already has. Made by
+ * the server and handed back to it unchanged (`_meta.history.cursor`).
+ */
+export interface HistoryCursor {
+  readonly index: number;
+  readonly ts: string;
+  readonly digest: string;
+}
+
+/** Where a page of history lies: whether anything is before it, and how to ask for that. */
+export interface HistoryPosition {
+  readonly hasMore: boolean;
+  readonly cursor: HistoryCursor | null;
+}
+
+export function parseHistoryCursor(raw: unknown): HistoryCursor | null {
+  if (!isRecord(raw)) return null;
+  const { index, ts, digest } = raw;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return null;
+  if (typeof ts !== "string" || typeof digest !== "string" || !ts || !digest) return null;
+  return { index, ts, digest };
+}
+
+/**
+ * Reads the paging details of a `session/load` response (`_meta.history`) or of a
+ * `_cc.leafai/session/history` result. `null` when there are none: a server that
+ * does not page sent the whole history.
+ */
+export function parseHistoryPosition(raw: unknown): HistoryPosition | null {
+  if (!isRecord(raw) || typeof raw.hasMore !== "boolean") return null;
+  const cursor = parseHistoryCursor(raw.cursor);
+  // Without a cursor there is no way to ask for more, whatever the flag says.
+  return { hasMore: raw.hasMore && cursor !== null, cursor };
+}
+
 // ---- session updates ------------------------------------------------------------
 
 export type SessionUpdate =

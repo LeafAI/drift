@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SocketHandlers } from "../acp/socket";
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
-import { CLOSE_SESSION_ENDED, Controller, type Clock } from "./controller";
+import { CLOSE_SESSION_ENDED, Controller, HISTORY_PAGE, type Clock } from "./controller";
 
 /** A manually driven clock: nothing happens until `advance` says so. */
 class FakeClock implements Clock {
@@ -35,11 +35,17 @@ class FakeServer {
   };
   get last() { return this.sockets[this.sockets.length - 1]!; }
   /** Opens the newest socket and answers initialize + session/list. */
+  /** Whether `initialize` says the server can page history. Off by default: an older server. */
+  pagesHistory = false;
   async connect(sessions: unknown[] = [], idx = this.sockets.length - 1, queuePromotion = false) {
     const s = this.sockets[idx]!;
     s.handlers.onOpen();
     await tick();
-    this.answer(s, "initialize", { protocolVersion: 1, ...(queuePromotion ? { agentCapabilities: { _meta: { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", dequeue: "_cc.leafai/session/dequeue", progress: "_cc.leafai/session/queueProgress" } } } } : {}) });
+    const meta = {
+      ...(queuePromotion && { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", dequeue: "_cc.leafai/session/dequeue", progress: "_cc.leafai/session/queueProgress" } }),
+      ...(this.pagesHistory && { "cc.leafai/sessionHistory": { version: 1, limit: "cc.leafai/historyLimit", since: "cc.leafai/historySince", page: "_cc.leafai/session/history", maxLimit: 1000 } }),
+    };
+    this.answer(s, "initialize", { protocolVersion: 1, ...(Object.keys(meta).length > 0 ? { agentCapabilities: { _meta: meta } } : {}) });
     await tick();
     this.answer(s, "session/list", { sessions });
     await tick();
@@ -315,6 +321,188 @@ describe("loading a session", () => {
     server.last.handlers.onMessage(JSON.stringify({ id: req.id, error: { code: -32602, message: "session not found: nope" } }));
     await p;
     expect(state().error).toContain("session not found");
+  });
+});
+
+describe("paging history", () => {
+  const HISTORY = "_cc.leafai/session/history";
+  const C1 = { index: 40, ts: "2026-01-01T00:00:40Z", digest: "d40" };
+  const C2 = { index: 8, ts: "2026-01-01T00:00:08Z", digest: "d8" };
+  const userChunk = (text: string) => ({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+  const agentChunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const texts = (state: () => any, id = "s1") => state().app.open[id].items.map((i: any) => i.text);
+  const requests = (server: FakeServer, method: string) => server.last.sent.filter((m) => m.method === method);
+
+  /** A connected controller with `s1` loaded: its newest message showing, more before it. */
+  async function loaded(position: unknown = { hasMore: true, cursor: C1 }) {
+    const r = rig(); r.server.pagesHistory = true; r.c.start();
+    await r.server.connect([SESSION]);
+    const loading = r.c.load("s1"); await tick();
+    r.server.answer(r.server.last, "session/load", { modes: null, _meta: { history: position } });
+    await loading;
+    r.server.push(r.server.last, "session/update", chunk("s1", "newest"));
+    r.clock.advance(300);
+    return r;
+  }
+
+  test("a server that pages is asked for one page; an older one is asked as before", async () => {
+    const paging = await loaded();
+    expect(requests(paging.server, "session/load")[0].params._meta).toEqual({ "cc.leafai/historyLimit": HISTORY_PAGE });
+    expect(paging.state().app.open["s1"]!.history).toMatchObject({ hasMore: true, cursor: C1, loading: false });
+
+    const old = rig(); old.c.start();
+    await old.server.connect([SESSION]);
+    const loading = old.c.load("s1"); await tick();
+    expect(requests(old.server, "session/load")[0].params._meta).toBeUndefined();
+    old.server.answer(old.server.last, "session/load", { modes: null });
+    await loading;
+    // The whole history arrived, so there is nothing to page and nothing is asked.
+    expect(old.state().app.open["s1"]!.history).toBeUndefined();
+    expect(await old.c.loadOlder("s1")).toBe(false);
+    expect(requests(old.server, HISTORY)).toHaveLength(0);
+  });
+
+  test("a server that pages but sent everything leaves nothing to page", async () => {
+    const { c, server, state } = await loaded({ hasMore: false, cursor: C1 });
+    expect(state().app.open["s1"]!.history).toMatchObject({ hasMore: false });
+    expect(await c.loadOlder("s1")).toBe(false);
+    expect(requests(server, HISTORY)).toHaveLength(0);
+  });
+
+  test("an older page is asked for by cursor and put in front of what is showing", async () => {
+    const { c, server, state } = await loaded();
+    const older = c.loadOlder("s1"); await tick();
+    expect(state().app.open["s1"]!.history!.loading).toBe(true);
+    expect(requests(server, HISTORY)[0].params).toEqual({ sessionId: "s1", before: C1, limit: HISTORY_PAGE });
+    server.answer(server.last, HISTORY, { sessionId: "s1", hasMore: true, cursor: C2, updates: [userChunk("old question"), agentChunk("old answer, ")] });
+    expect(await older).toBe(true);
+    expect(texts(state)).toEqual(["old question", "old answer, newest"]);
+    expect(state().app.open["s1"]!.history).toMatchObject({ hasMore: true, cursor: C2, loading: false });
+
+    // The next page is asked for from where this one started, and ends the paging.
+    const oldest = c.loadOlder("s1"); await tick();
+    expect(requests(server, HISTORY)[1].params.before).toEqual(C2);
+    server.answer(server.last, HISTORY, { sessionId: "s1", hasMore: false, cursor: null, updates: [userChunk("first"), agentChunk("first answer")] });
+    expect(await oldest).toBe(false);
+    expect(texts(state)).toEqual(["first", "first answer", "old question", "old answer, newest"]);
+    expect(await c.loadOlder("s1")).toBe(false);
+    expect(requests(server, HISTORY)).toHaveLength(2);
+  });
+
+  test("only one request for older history is in flight at a time", async () => {
+    const { c, server } = await loaded();
+    const first = c.loadOlder("s1");
+    expect(await c.loadOlder("s1")).toBe(false);
+    await tick();
+    expect(requests(server, HISTORY)).toHaveLength(1);
+    server.answer(server.last, HISTORY, { hasMore: false, cursor: null, updates: [] });
+    await first;
+  });
+
+  test("live output arriving while a page is fetched stays after it", async () => {
+    const { c, server, state } = await loaded();
+    const older = c.loadOlder("s1"); await tick();
+    server.push(server.last, "session/update", { sessionId: "s1", update: userChunk("live") });
+    server.answer(server.last, HISTORY, { hasMore: false, cursor: null, updates: [userChunk("old")] });
+    await older;
+    expect(texts(state)).toEqual(["old", "newest", "live"]);
+  });
+
+  test("a failed request is shown as failed and can be retried", async () => {
+    const { c, server, state } = await loaded();
+    const failing = c.loadOlder("s1"); await tick();
+    const req = requests(server, HISTORY)[0];
+    server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "boom" } }));
+    expect(await failing).toBe(false);
+    expect(state().app.open["s1"]!.history).toMatchObject({ failed: true, loading: false, hasMore: true });
+    expect(state().error).toBeNull(); // a note in the transcript, not a page-level error
+
+    const retry = c.loadOlder("s1"); await tick();
+    expect(state().app.open["s1"]!.history!.failed).toBeUndefined();
+    server.answer(server.last, HISTORY, { hasMore: false, cursor: null, updates: [userChunk("old")] });
+    await retry;
+    expect(texts(state)).toEqual(["old", "newest"]);
+  });
+
+  test("a cursor the server no longer knows ends the paging with an explanation", async () => {
+    const { c, server, state } = await loaded();
+    const older = c.loadOlder("s1"); await tick();
+    const req = requests(server, HISTORY)[0];
+    server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "history cursor not found", data: { reason: "cursor_not_found" } } }));
+    expect(await older).toBe(false);
+    expect(state().app.open["s1"]!.history).toMatchObject({ hasMore: false, cursor: null });
+    expect(state().notices.map((n) => n.text).join(" ")).toContain("compacted");
+    expect(await c.loadOlder("s1")).toBe(false);
+    expect(requests(server, HISTORY)).toHaveLength(1);
+  });
+
+  test("a page that answers after the session was loaded again is dropped", async () => {
+    const { c, server, state, clock } = await loaded();
+    const stale = c.loadOlder("s1"); await tick();
+    const reload = c.load("s1"); await tick();
+    server.answer(server.last, "session/load", { modes: null, _meta: { history: { hasMore: true, cursor: C1 } } });
+    await reload;
+    server.push(server.last, "session/update", chunk("s1", "fresh"));
+    clock.advance(300);
+    server.answer(server.last, HISTORY, { hasMore: false, cursor: null, updates: [userChunk("STALE")] });
+    expect(await stale).toBe(false);
+    expect(texts(state)).toEqual(["fresh"]);
+    expect(state().app.open["s1"]!.history).toMatchObject({ hasMore: true, cursor: C1, loading: false });
+  });
+
+  test("nothing is asked while the session is still replaying", async () => {
+    const r = rig(); r.server.pagesHistory = true; r.c.start();
+    await r.server.connect([SESSION]);
+    const loading = r.c.load("s1"); await tick();
+    expect(await r.c.loadOlder("s1")).toBe(false);
+    r.server.answer(r.server.last, "session/load", { modes: null, _meta: { history: { hasMore: true, cursor: C1 } } });
+    await loading;
+    expect(await r.c.loadOlder("s1")).toBe(false); // replay not finished
+    expect(requests(r.server, HISTORY)).toHaveLength(0);
+  });
+
+  test("loading again asks for everything back to the oldest message that was showing", async () => {
+    const { c, server, clock } = await loaded();
+    const older = c.loadOlder("s1"); await tick();
+    server.answer(server.last, HISTORY, { hasMore: true, cursor: C2, updates: [userChunk("scrolled back to")] });
+    await older;
+
+    // The connection drops and comes back: the open tab is loaded again.
+    server.last.handlers.onClose(1006, "");
+    clock.advance(500);
+    await server.connect([SESSION], 1);
+    const again = requests(server, "session/load")[0];
+    expect(again.params._meta).toMatchObject({ "cc.leafai/historyLimit": HISTORY_PAGE, "cc.leafai/historySince": C2 });
+  });
+
+  test("a dropped connection does not leave a page marked as loading", async () => {
+    const { c, server, state, clock } = await loaded();
+    void c.loadOlder("s1"); await tick();
+    expect(state().app.open["s1"]!.history!.loading).toBe(true);
+    server.last.handlers.onClose(1006, "");
+    expect(state().app.open["s1"]!.history!.loading).toBe(false);
+    clock.advance(500);
+  });
+
+  test("loading everything pages until the beginning, in large pages", async () => {
+    const { c, server, state } = await loaded();
+    const all = c.loadAllHistory("s1"); await tick();
+    expect(requests(server, HISTORY)[0].params.limit).toBeGreaterThan(HISTORY_PAGE);
+    server.answer(server.last, HISTORY, { hasMore: true, cursor: C2, updates: [userChunk("b")] });
+    await tick();
+    expect(requests(server, HISTORY)).toHaveLength(2);
+    server.answer(server.last, HISTORY, { hasMore: false, cursor: null, updates: [agentChunk("a")] });
+    await all;
+    expect(texts(state)).toEqual(["a", "b", "newest"]);
+    expect(state().app.open["s1"]!.history).toMatchObject({ hasMore: false });
+  });
+
+  test("a malformed page is a failure, not a silent end of history", async () => {
+    const { c, server, state } = await loaded();
+    const older = c.loadOlder("s1"); await tick();
+    server.answer(server.last, HISTORY, { updates: "nope" });
+    expect(await older).toBe(false);
+    expect(state().app.open["s1"]!.history).toMatchObject({ failed: true, hasMore: true });
   });
 });
 

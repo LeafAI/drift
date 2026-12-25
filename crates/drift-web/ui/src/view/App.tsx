@@ -608,7 +608,7 @@ export function App({ controller }: { controller: Controller }) {
             </header>
             {effectiveLayout === "1x1" ? (
               <>
-                <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} />
+                <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} onLoadOlder={() => void controller.loadOlder(session.id)} />
                 <Composer
                   key={`composer-${session.id}`}
                   disabled={!connected || session.replaying}
@@ -655,6 +655,7 @@ export function App({ controller }: { controller: Controller }) {
                       onStop={() => controller.stop(id)}
                       onPromote={(rid) => void controller.promotePrompt(id, rid)}
                       onRemoveQueued={(rid) => void controller.removeQueuedPrompt(id, rid)}
+                      onLoadOlder={() => void controller.loadOlder(id)}
                       onThinkingChange={(level) => void controller.setThinkingLevel(id, level)}
                       onSend={(text, attachments) => void controller.send(id, text, false, attachments)}
                     />
@@ -683,6 +684,7 @@ export function App({ controller }: { controller: Controller }) {
         <DiffPanel
           key={session.id}
           session={session}
+          onLoadAllHistory={() => void controller.loadAllHistory(session.id)}
           exitFullscreenSignal={exitDiffFullscreen}
           onFullscreenChange={setDiffFullscreen}
           base={baseOf(session.id, app.sessions)}
@@ -851,6 +853,7 @@ function SessionPane({
   onStop,
   onPromote,
   onRemoveQueued,
+  onLoadOlder,
   onThinkingChange,
   onSend,
 }: {
@@ -865,6 +868,7 @@ function SessionPane({
   onStop(): void;
   onPromote(requestId: string): void;
   onRemoveQueued(requestId: string): void;
+  onLoadOlder(): void;
   onThinkingChange(level: string): void;
   onSend(text: string, attachments?: readonly import("../lib/attachments").Attachment[]): void;
 }) {
@@ -903,6 +907,7 @@ function SessionPane({
         onStop={onStop}
         onPromote={onPromote}
         onRemoveQueued={onRemoveQueued}
+        onLoadOlder={onLoadOlder}
       />
       <Composer
         disabled={!connected || session.replaying}
