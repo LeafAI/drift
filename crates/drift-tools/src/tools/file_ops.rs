@@ -681,6 +681,19 @@ impl FileEditTool {
             // Exact first; then the two whitespace-only relaxations a model's
             // quote most often needs (see `edit_match`). The reply names the
             // mode so the model knows its quote was not verbatim.
+            //
+            // `file_read` shows lines without their terminators, so a quote from
+            // a CRLF file arrives with LF. Both strings take on the file's own
+            // line ending first, or the edit would leave the file with a mix.
+            let (crlf_old, crlf_new);
+            let (old, new) = match super::edit_match::line_ending(&file_content) {
+                "\r\n" => {
+                    crlf_old = super::edit_match::with_line_ending(old, "\r\n");
+                    crlf_new = super::edit_match::with_line_ending(new, "\r\n");
+                    (crlf_old.as_str(), crlf_new.as_str())
+                }
+                _ => (old, new),
+            };
             let (mode, occurrences) = super::edit_match::locate(&file_content, old, new);
 
             if occurrences.is_empty() {
@@ -797,11 +810,11 @@ impl FileEditTool {
             lines.splice(start_idx..=end_idx, new_lines);
         }
 
-        let new_content = if file_content.ends_with('\n') || file_content.is_empty() {
-            lines.join("\n") + "\n"
-        } else {
-            lines.join("\n")
-        };
+        let eol = super::edit_match::line_ending(&file_content);
+        let mut new_content = lines.join(eol);
+        if file_content.ends_with('\n') || file_content.is_empty() {
+            new_content.push_str(eol);
+        }
 
         std::fs::write(path, &new_content).map_err(|e| {
             ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
@@ -1314,6 +1327,30 @@ mod tests {
             "impl X {\n    fn f() {\n        2\n    }\n}\n"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_keeps_crlf_line_endings_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.cs");
+        let edit = |args: serde_json::Value| {
+            std::fs::write(&file, "one\r\n\ttwo\r\nthree\r\n").unwrap();
+            let mut input = args;
+            input["path"] = file.to_str().unwrap().into();
+            let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
+            (result, std::fs::read_to_string(&file).unwrap())
+        };
+        // A one-line quote replaced by several lines.
+        let (_, out) = edit(serde_json::json!({"old_string": "two", "new_string": "2\n\t2b"}));
+        assert_eq!(out, "one\r\n\t2\r\n\t2b\r\nthree\r\n");
+        // A multi-line quote is an exact match, not a relaxed one.
+        let (result, out) =
+            edit(serde_json::json!({"old_string": "one\n\ttwo", "new_string": "1\n\t2"}));
+        assert_eq!(out, "1\r\n\t2\r\nthree\r\n");
+        assert!(result.get("match").is_none(), "{result}");
+        // Line mode must not rewrite the endings of untouched lines.
+        let (_, out) = edit(serde_json::json!({"start_line": 2, "end_line": 2, "content": "x\ny"}));
+        assert_eq!(out, "one\r\nx\r\ny\r\nthree\r\n");
     }
 
     #[test]

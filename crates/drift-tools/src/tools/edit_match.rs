@@ -39,6 +39,18 @@ pub struct Located {
     pub replacement: String,
 }
 
+/// The line terminator of `content`: CRLF only when every line uses it. A file
+/// with mixed endings has no single style to follow and is treated as LF.
+pub fn line_ending(content: &str) -> &'static str {
+    let crlf = content.matches("\r\n").count();
+    if crlf > 0 && crlf == content.matches('\n').count() { "\r\n" } else { "\n" }
+}
+
+/// `text` with every line terminator replaced by `eol`.
+pub fn with_line_ending(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', eol)
+}
+
 /// Every occurrence of `old` in `content`, found by the first mode that
 /// yields at least one. `new` is the replacement the caller wants; the
 /// returned `replacement` is `new` re-indented to match the file when the
@@ -245,6 +257,14 @@ mod tests {
         let (mode, found) = locate(content, "a\nb", "c\nd");
         assert_eq!(mode, MatchMode::TrailingWhitespace);
         assert_eq!(found[0].end, "a\r\nb".len());
+    }
+
+    #[test]
+    fn line_ending_is_crlf_only_when_uniform() {
+        assert_eq!(line_ending("a\r\nb\r\n"), "\r\n");
+        assert_eq!(line_ending("a\r\nb\n"), "\n");
+        assert_eq!(line_ending("a"), "\n");
+        assert_eq!(with_line_ending("a\r\nb\nc", "\r\n"), "a\r\nb\r\nc");
     }
 
     #[test]
