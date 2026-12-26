@@ -436,6 +436,7 @@ impl ChatGptClient {
             tool_calls,
             tool_results: Vec::new(),
             is_finished: true,
+            truncated: false,
             reasoning_content: None,
             usage,
             model_used: None,
