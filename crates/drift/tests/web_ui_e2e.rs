@@ -1442,3 +1442,62 @@ browser_test!(scrolling_back_loads_earlier_messages_and_keeps_the_readers_place,
     .await
     .unwrap();
 });
+
+browser_test!(a_lost_connection_goes_on_from_the_break_without_moving_the_reader, |chrome| {
+    let r = rig("REPLY_WHILE_AWAY", &[]).await;
+    seed_long_session(r._home.path(), "longhistory", 60);
+    let url = format!("http://{}/app", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = browser.new_tab().unwrap();
+        // Keeps hold of the page's sockets, to cut the connection and to see what is asked for.
+        tab.call_method(headless_chrome::protocol::cdp::Page::AddScriptToEvaluateOnNewDocument {
+            source: "window.__sockets = []; window.__loads = []; const Real = WebSocket; \
+                     window.WebSocket = class extends Real { \
+                       constructor(...a) { super(...a); window.__sockets.push(this); } \
+                       send(t) { if (String(t).includes('\"session/load\"')) window.__loads.push(JSON.parse(t).params._meta); super.send(t); } };"
+                .into(),
+            world_name: None,
+            include_command_line_api: None,
+            run_immediately: None,
+        })
+        .unwrap();
+        tab.navigate_to(&url).unwrap();
+        tab.wait_for_element("button.session[data-session='longhistory']").unwrap().click().unwrap();
+        wait_for(&tab, "the newest message", "document.querySelectorAll('.msg').length === 32");
+        wait_for(&tab, "the composer", "!!document.querySelector('textarea:not([disabled])')");
+
+        // Read further up, then send a prompt and lose the connection before its answer.
+        tab.find_element("textarea").unwrap().click().unwrap();
+        tab.type_str("a question").unwrap();
+        js(&tab, "document.querySelector('.chat').scrollTop = 900");
+        std::thread::sleep(Duration::from_millis(300));
+        js(
+            &tab,
+            "(() => { const top = document.querySelector('.chat').getBoundingClientRect().top; \
+             const m = [...document.querySelectorAll('.msg')]; m.forEach(x => { x.__kept = true; }); \
+             window.__probe = m.find(x => x.getBoundingClientRect().top >= top); \
+             window.__probeTop = window.__probe.getBoundingClientRect().top; })()",
+        );
+        tab.press_key("Enter").unwrap();
+        wait_for(&tab, "the prompt", "document.querySelectorAll('.msg').length > 32");
+        js(&tab, "window.__sockets.at(-1).close()");
+
+        let answered = "[...document.querySelectorAll('.msg')].some(m => m.textContent.includes('REPLY_WHILE_AWAY'))";
+        wait_for(&tab, "a new connection", "window.__sockets.length > 1 && window.__loads.length > 1");
+        wait_for(&tab, "the answer", answered);
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(js(&tab, "!!window.__loads.at(-1)['cc.leafai/historyAfter']"), json!(true));
+        assert_eq!(js(&tab, "document.querySelectorAll('.msg').length"), json!(34));
+        assert_eq!(
+            js(&tab, "[...document.querySelectorAll('.msg')].filter(m => m.__kept).length"),
+            json!(32),
+            "every message that was showing is still the same element"
+        );
+        let moved = js(&tab, "Math.abs(window.__probe.getBoundingClientRect().top - window.__probeTop)");
+        assert!(moved.as_f64().unwrap() <= 2.0, "the reader's place moved by {moved}px");
+    })
+    .await
+    .unwrap();
+});

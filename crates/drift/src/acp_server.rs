@@ -160,6 +160,8 @@ pub(crate) type ConnectionEpoch = Arc<ConnectionMeta>;
 pub(crate) struct ConnectionMeta {
     owner: Option<String>,
     peer: AtomicBool,
+    /// The client asked to be told how much of a session it has been sent.
+    checkpoints: AtomicBool,
     closed: AtomicBool,
     trusted_local: bool,
     /// Set only for transports that support session-owned turns.
@@ -180,6 +182,7 @@ impl ConnectionMeta {
         Self {
             owner,
             peer: AtomicBool::new(false),
+            checkpoints: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             trusted_local: false,
             revoked: None,
@@ -428,6 +431,33 @@ impl ConnectionRegistry {
 
     pub(crate) async fn connection_count(&self, session_id: &str) -> usize {
         self.inner.lock().await.get(session_id).map_or(0, Vec::len)
+    }
+
+    /// Tells the clients of `session_id` that asked for it where the history stands as a turn
+    /// starts (only the client `prompter` identifies, which sent the prompt) or ends (`None`:
+    /// all of them). A client told of both has been sent everything up to `cursor`; one told
+    /// only of the end has missed something and can ask for it.
+    pub(crate) async fn checkpoint(
+        &self,
+        session_id: &str,
+        prompter: Option<&ConnectionEpoch>,
+        cursor: drift_core::HistoryCursor,
+    ) {
+        let turn = if prompter.is_some() { "started" } else { "ended" };
+        let map = self.inner.lock().await;
+        for entry in map.get(session_id).into_iter().flatten() {
+            if !entry.epoch.checkpoints.load(Ordering::SeqCst)
+                || prompter.is_some_and(|only| !Arc::ptr_eq(only, &entry.epoch))
+            {
+                continue;
+            }
+            if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
+                crate::session_history::SESSION_CHECKPOINT_METHOD,
+                serde_json::json!({ "sessionId": session_id, "turn": turn, "cursor": cursor }),
+            ) {
+                let _ = entry.connection.send_notification(notification);
+            }
+        }
     }
 
     /// Whether the connection `epoch` identifies is registered for `session_id`: it loaded,
@@ -2325,6 +2355,15 @@ impl AcpServer {
                         {
                             state.connections.enter_peer_mode(&epoch).await;
                         }
+                        let checkpoints = initialize
+                            .meta
+                            .as_ref()
+                            .and_then(|m| {
+                                m.get(crate::session_history::HISTORY_CHECKPOINTS_META_KEY)
+                            })
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true);
+                        epoch.checkpoints.store(checkpoints, Ordering::SeqCst);
                         Self::handle_initialize(state, initialize, responder).await;
                         Ok(())
                     }
@@ -3884,6 +3923,14 @@ impl AcpServer {
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let mut meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
+        if let Some(history) = history.as_ref().filter(|history| history.inline) {
+            let inline = Self::inline_history(&state, &session_id, history).await;
+            meta.insert(crate::session_history::HISTORY_META_KEY.to_string(), inline);
+            let response = LoadSessionResponse::new().modes(Some(mode_state)).meta(Some(meta));
+            let _ = responder.respond(response);
+            Self::advertise_commands(&connection, req.session_id);
+            return;
+        }
         // A client that asked for a limit is replayed one page, the end of the history, and
         // told where it starts so it can fetch what came before (`_cc.leafai/session/history`).
         // Taken once, here: the response describes exactly the messages that are replayed.
@@ -3926,6 +3973,44 @@ impl AcpServer {
         // it unless the client asked for a limit. `session/resume` deliberately
         // does not do this -- see `replay_session_history`'s doc comment.
         Self::replay_session_history(&state, &session_id, &connection, page).await;
+    }
+
+    /// The history of a `session/load` that wants it in the response: what came after the
+    /// message the client names (`resumed`), or the newest page if it names none, the message
+    /// is gone, or too much has happened since.
+    async fn inline_history(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        request: &crate::session_history::LoadHistory,
+    ) -> serde_json::Value {
+        let manager = &state.session_manager;
+        let missed = match &request.after {
+            Some(cursor) => {
+                let limit = crate::session_history::MAX_HISTORY_LIMIT;
+                manager
+                    .history_page(session_id, drift_core::HistoryRange::After(cursor), limit)
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        let resumed = missed.is_some();
+        let page = match missed {
+            Some(page) => page,
+            None => match manager.history_page(session_id, request.range(), request.limit).await {
+                Ok(page) => page,
+                Err(_) => return serde_json::Value::Null,
+            },
+        };
+        let mut updates = Vec::new();
+        Self::replay_messages(state, session_id, &page.messages, &mut |update| {
+            updates.push(update)
+        })
+        .await;
+        let mut details = crate::session_history::page_details(&page);
+        details.insert("resumed".into(), serde_json::json!(resumed));
+        details.insert("updates".into(), serde_json::json!(updates));
+        serde_json::Value::Object(details)
     }
 
     /// Handles `_cc.leafai/session/history`: the page of a session's history before a cursor.
@@ -5313,6 +5398,7 @@ impl AcpServer {
                 .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
             return;
         }
+        let sender_epoch = epoch.clone();
 
         Self::queue_progress(&connection, &req, "started", None);
 
@@ -5744,6 +5830,11 @@ impl AcpServer {
         if let Err(e) = state.session_manager.add_message(&session_id, user_message).await {
             tracing::warn!("Failed to add message for session {}: {}", session_id.0, e);
         }
+        // The sender shows its own prompt, so it has everything up to here. The others are not
+        // told the prompt; they get it from the history if they have to catch up.
+        if let Some(cursor) = state.session_manager.history_end(&session_id).await {
+            state.connections.checkpoint(&raw_id, Some(&sender_epoch), cursor).await;
+        }
 
         // Record user trajectory event
         if let Err(e) = state
@@ -5845,9 +5936,17 @@ impl AcpServer {
             tracing::warn!("Failed to save messages for session {}: {}", session_id.0, e);
         }
 
+        // Everything streamed has been delivered (the forwarders above are drained). Said only
+        // after the text the arms below still send.
+        let turn_end = async {
+            if let Some(cursor) = state.session_manager.history_end(&session_id).await {
+                state.connections.checkpoint(&raw_id, None, cursor).await;
+            }
+        };
         match result {
             None => {
                 info!("Prompt turn for session {} cancelled by client", session_id.0);
+                turn_end.await;
                 let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
             }
             Some(Ok(final_response)) => {
@@ -5860,6 +5959,7 @@ impl AcpServer {
                     )
                     .await;
                 }
+                turn_end.await;
 
                 let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
@@ -5879,6 +5979,7 @@ impl AcpServer {
                     ))),
                 )
                 .await;
+                turn_end.await;
                 if let Err(rec_err) = state
                     .session_manager
                     .record_event(

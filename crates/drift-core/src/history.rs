@@ -56,6 +56,9 @@ pub enum HistoryRange<'a> {
     /// The newest messages, reaching back at least to the one the cursor
     /// names. If that message is gone, the same as [`HistoryRange::Newest`].
     NewestSince(&'a HistoryCursor),
+    /// Everything after the message the cursor names: what a client that was
+    /// cut off there has missed.
+    After(&'a HistoryCursor),
 }
 
 /// One page of a session's history, with the messages themselves.
@@ -64,6 +67,9 @@ pub struct HistoryPage {
     /// `window.start..window.end` of the session's history, oldest first.
     pub messages: Vec<Message>,
     pub window: HistoryWindow,
+    /// Names the newest message the session held when the page was taken: a
+    /// client that has the page can later ask for what came after it.
+    pub end: Option<HistoryCursor>,
     /// How many messages the session held when the page was taken.
     pub total: usize,
 }
@@ -177,6 +183,24 @@ fn makes_calls(message: &Message) -> bool {
 fn splits_an_exchange(messages: &[Message], start: usize) -> bool {
     matches!(messages[start], Message::Tool(_))
         || (makes_calls(&messages[start]) && makes_calls(&messages[start - 1]))
+}
+
+/// Everything after `messages[known]`, or `None` if that is more than `limit`.
+/// It starts exactly there, inside a tool exchange if need be: the client has
+/// what came before.
+pub fn window_after(
+    messages: &[Message],
+    times: &[DateTime<Utc>],
+    known: usize,
+    limit: usize,
+) -> Option<HistoryWindow> {
+    let (start, end) = (known + 1, messages.len());
+    (end - start <= limit).then(|| HistoryWindow {
+        start,
+        end,
+        has_more: messages[..start].iter().any(is_shown),
+        cursor: cursor_at(messages, times, start),
+    })
 }
 
 /// The window `start..end`, with `start` moved back out of any tool exchange.
@@ -342,6 +366,17 @@ mod tests {
         // Reaching a tool result brings its call along.
         let tools = vec![user("go"), call("c"), result("c"), user("end")];
         assert_eq!(window_reaching(&tools, &spaced(4), 1, 2).start, 1);
+    }
+
+    #[test]
+    fn a_window_after_a_message_is_exactly_what_followed_it() {
+        let messages = vec![user("go"), call("c"), result("c"), user("end")];
+        let times = spaced(4);
+        let after = window_after(&messages, &times, 1, 10).unwrap();
+        assert_eq!((after.start, after.end), (2, 4), "not widened: the call is already there");
+        let nothing = window_after(&messages, &times, 3, 10).unwrap();
+        assert_eq!((nothing.start, nothing.end, nothing.cursor), (4, 4, None));
+        assert!(window_after(&messages, &times, 0, 2).is_none(), "three messages, two allowed");
     }
 
     #[test]
