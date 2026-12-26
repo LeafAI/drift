@@ -9,6 +9,7 @@ import type { ThinkingLevel } from "../acp/client";
  */
 
 import type {
+  Checkpoint,
   DiffTruncation,
   HistoryCursor,
   HistoryPosition,
@@ -71,6 +72,15 @@ export interface HistoryState {
   readonly nextKey: number;
 }
 
+/** The part of a transcript known to be complete, and the message it ends with. */
+export interface SyncPoint {
+  readonly cursor: HistoryCursor;
+  readonly items: readonly ChatItem[];
+  readonly tools: Readonly<Record<string, ToolRecord>>;
+  /** The turn running now has been seen from its start, right after `cursor`. */
+  readonly following: boolean;
+}
+
 export interface SessionState {
   readonly id: string;
   readonly title: string;
@@ -87,6 +97,8 @@ export interface SessionState {
   readonly queued?: readonly QueuedPrompt[];
   readonly thinkingLevel?: ThinkingLevel | null;
   readonly history?: HistoryState;
+  /** Where to go on from after a lost connection. Absent until the server has said. */
+  readonly synced?: SyncPoint;
   readonly nextKey: number;
 }
 
@@ -333,22 +345,139 @@ export function prependHistory(
   let page: SessionState = { ...newSession(id), nextKey: s.history.nextKey };
   for (const update of updates) page = applyUpdate(page, update, now);
 
-  const shownKeys = new Map(s.items.flatMap((item) => (item.kind === "tool" ? [[item.id, item.key] as const] : [])));
+  const history: HistoryState = { ...position, loading: false, nextKey: page.nextKey };
+  const synced = s.synced && { ...s.synced, ...inFrontOf(id, page, s.synced) };
+  const next = { ...s, ...inFrontOf(id, page, s), history, ...(synced && { synced }) };
+  return { ...app, open: { ...app.open, [id]: next } };
+}
+
+type Transcript = Pick<SessionState, "items" | "tools">;
+
+function inFrontOf(id: string, page: Transcript, shown: Transcript): Transcript {
+  const shownKeys = new Map(shown.items.flatMap((item) => (item.kind === "tool" ? [[item.id, item.key] as const] : [])));
   const older = page.items.map((item): ChatItem => ({
     ...item,
     // A call already on screen moves, it is not a new row: it keeps its key.
     key: (item.kind === "tool" && shownKeys.get(item.id)) || item.key.replace(`${id}:`, `${id}:h`),
   }));
   const tools = { ...page.tools };
-  for (const [toolId, shown] of Object.entries(s.tools)) {
+  for (const [toolId, record] of Object.entries(shown.tools)) {
     const earlier = page.tools[toolId];
-    tools[toolId] = earlier ? laterTool(earlier, shown) : shown;
+    tools[toolId] = earlier ? laterTool(earlier, record) : record;
   }
+  return { items: joinItems(older, withoutTools(shown.items, page.tools)), tools };
+}
 
-  const newer = withoutTools(s.items, page.tools);
-  const history: HistoryState = { ...position, loading: false, nextKey: page.nextKey };
-  const next = { ...s, items: joinItems(older, newer), tools, history };
-  return { ...app, open: { ...app.open, [id]: next } };
+// ---- going on after a lost connection ----------------------------------------------
+
+/** The connection is gone: a turn still running will be seen only in part. */
+export function lostTrack(s: SessionState): SessionState {
+  return s.synced?.following ? { ...s, synced: { ...s.synced, following: false } } : s;
+}
+
+/**
+ * Takes in where the server says the history stands. Returns the new state, and
+ * whether something was missed that must be asked for.
+ *
+ * A turn counts as seen in full only if it started right after the last known
+ * message; otherwise (another client's prompt, a scheduled turn, a connection
+ * made halfway) its end is not taken as proof of anything.
+ */
+export function reachCheckpoint(app: AppState, id: string, { turn, cursor }: Checkpoint): { app: AppState; missed: boolean } {
+  const s = app.open[id];
+  if (!s) return { app, missed: false };
+  const follows = turn === "started" ? !s.synced || cursor.index === s.synced.cursor.index + 1 : !!s.synced?.following;
+  if (!follows) {
+    return { app: { ...app, open: { ...app.open, [id]: lostTrack(s) } }, missed: turn === "ended" };
+  }
+  const synced: SyncPoint = { cursor, items: s.items, tools: s.tools, following: turn === "started" };
+  return { app: { ...app, open: { ...app.open, [id]: { ...s, synced } } }, missed: false };
+}
+
+/**
+ * Goes on from the last known message: everything up to it stays exactly as it
+ * is on screen, and what came after is brought up to date. With `resumed` false
+ * the messages are not a continuation but the newest page, and stand alone.
+ */
+export function catchUp(
+  app: AppState,
+  id: string,
+  loaded: { resumed: boolean; updates: readonly SessionUpdate[]; end: HistoryCursor | null },
+  now: number,
+): AppState {
+  const s = app.open[id];
+  if (!s) return app;
+  const base: Transcript = loaded.resumed && s.synced ? s.synced : { items: [], tools: {} };
+  let next: SessionState = { ...s, items: base.items, tools: base.tools };
+  for (const update of loaded.updates) next = applyUpdate(next, update, now);
+
+  const known = s.synced?.items.length ?? 0;
+  // Compared from the last known item on: text that followed may have joined it.
+  const from = loaded.resumed ? Math.max(0, known - 1) : 0;
+  const { items, extra } = settle(s.items.slice(from), next.items.slice(from), s.tools, next.tools);
+  const complete = [...next.items.slice(0, from), ...items];
+  // A call seen to finish while the messages were on their way is not running again.
+  const tools = Object.fromEntries(Object.entries(next.tools).map(([toolId, record]) => {
+    const seen = s.tools[toolId];
+    return [toolId, seen && seen.status !== "in_progress" && record.status === "in_progress" ? seen : record];
+  }));
+  const synced: SyncPoint | undefined = loaded.end
+    ? { cursor: loaded.end, items: complete, tools, following: false }
+    : undefined;
+  const { synced: _old, ...rest } = next;
+  return {
+    ...app,
+    open: { ...app.open, [id]: {
+      ...rest,
+      items: [...complete, ...(loaded.resumed ? extra : [])],
+      tools: loaded.resumed ? { ...s.tools, ...tools } : tools,
+      replaying: false,
+      ...(synced && { synced }),
+    } },
+  };
+}
+
+/**
+ * Matches rows on screen with the rows that should be there. A row that is
+ * right is kept as it is, and one that has only grown keeps its key, so neither
+ * is drawn anew. `extra` are rows on screen beyond the messages the server has
+ * recorded -- the reply it is writing right now -- which stay, provided all
+ * before them agrees.
+ */
+function settle(
+  shown: readonly ChatItem[],
+  right: readonly ChatItem[],
+  shownTools: Readonly<Record<string, ToolRecord>>,
+  rightTools: Readonly<Record<string, ToolRecord>>,
+): { items: ChatItem[]; extra: readonly ChatItem[] } {
+  let agrees = true;
+  const items = right.map((item, i): ChatItem => {
+    const old = shown[i];
+    if (!old || old.kind !== item.kind) {
+      agrees &&= !old;
+      return item;
+    }
+    if (old.kind === "tool" && item.kind === "tool") {
+      agrees &&= old.id === item.id && !!shownTools[old.id] && !!rightTools[item.id];
+      return old.id === item.id ? old : item;
+    }
+    const [a, b] = [textOf(old), textOf(item)];
+    if (a === b) return old;
+    agrees &&= a.startsWith(b) || b.startsWith(a);
+    return { ...item, key: old.key };
+  });
+  // Rows moved out of step can bring one key twice; the first keeps it.
+  const seen = new Set<string>();
+  const unique = items.map((item, i) => {
+    const key = seen.has(item.key) ? right[i]!.key : item.key;
+    seen.add(key);
+    return key === item.key ? item : { ...item, key };
+  });
+  return { items: unique, extra: agrees ? shown.slice(right.length) : [] };
+}
+
+function textOf(item: ChatItem): string {
+  return item.kind === "tool" ? item.id : item.kind === "user" ? item.text : `${item.thought}\u0000${item.text}`;
 }
 
 /**

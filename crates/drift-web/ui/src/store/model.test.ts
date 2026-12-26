@@ -3,7 +3,7 @@ import type { SessionUpdate } from "../acp/types";
 import {
   addLocalUserMessage, applyToSession, applyUpdate, beginReplay, emptyApp, endReplay, newSession,
   activateSession, closeTab, openSession, removeSession, setBusy, setModes, setSessionList,
-  prependHistory, setHistory, setHistoryLoading, type AppState, type SessionState,
+  catchUp, lostTrack, prependHistory, reachCheckpoint, setHistory, setHistoryLoading, type AppState, type SessionState,
 } from "./model";
 
 const T = 1000;
@@ -395,5 +395,108 @@ describe("paging back through history", () => {
     prependHistory(before, "s", [user("old"), call("c0")], { hasMore: false, cursor: null }, T);
     setHistoryLoading(before, "s", true);
     expect(JSON.stringify(before)).toBe(frozen);
+  });
+});
+
+describe("going on after a lost connection", () => {
+  const at = (index: number) => ({ index, ts: "2026-01-01T00:00:00Z", digest: `d${index}` });
+  const user = (text: string): SessionUpdate => ({ kind: "user_chunk", text });
+  const show = (app: AppState, updates: SessionUpdate[]) => updates.reduce((a, u) => applyToSession(a, "s", u, T), app);
+  const shape = (s: SessionState) => ({
+    items: s.items.map(({ key: _key, ...rest }) => rest),
+    tools: Object.fromEntries(Object.entries(s.tools).map(([id, { startedAt: _at, ...rest }]) => [id, rest])),
+  });
+  const state = (app: AppState) => app.open["s"]!;
+  const drop = (app: AppState): AppState => ({ ...app, open: { ...app.open, s: lostTrack(state(app)) } });
+
+  const BEFORE = [user("q1"), chunk("a1"), call("c0"), done("c0", { rawOutput: "r0" }), chunk("tail")];
+  // One turn as it is recorded, message by message, and as it is streamed.
+  const TURN: SessionUpdate[][] = [
+    [{ kind: "thought_chunk", text: "hmm" }, chunk("let me look"), call("c1")], [done("c1", { rawOutput: "r1" })],
+    [call("c2")], [done("c2", { rawOutput: "r2" })], [chunk("all done, bye")],
+  ];
+  const STREAMED: SessionUpdate[] = [
+    { kind: "thought_chunk", text: "hm" }, { kind: "thought_chunk", text: "m" }, chunk("let me "), chunk("look"), call("c1"), done("c1", { rawOutput: "r1" }),
+    call("c2"), done("c2", { rawOutput: "r2" }), chunk("all done"), chunk(", bye"),
+  ];
+  const opened = () => catchUp(beginReplay(emptyApp, "s"), "s", { resumed: false, updates: BEFORE, end: at(5) }, T);
+  const prompted = () => reachCheckpoint(show(opened(), [user("q2")]), "s", { turn: "started", cursor: at(6) }).app;
+
+  test("cut off anywhere in a turn, what was missed completes it, and nothing already right is redrawn", () => {
+    const whole = state(show(prompted(), STREAMED));
+    for (let cut = 0; cut <= STREAMED.length; cut++) {
+      const app = drop(show(prompted(), STREAMED.slice(0, cut)));
+      const before = state(app).items;
+      const after = state(catchUp(app, "s", { resumed: true, updates: TURN.flat(), end: at(11) }, T));
+      expect(shape(after)).toEqual(shape(whole));
+      expect(after.replaying).toBe(false);
+      // Every row on screen keeps its key; all but the one being written keep their object too.
+      expect(after.items.slice(0, before.length).map((i) => i.key)).toEqual(before.map((i) => i.key));
+      before.slice(0, -1).forEach((item, i) => expect(after.items[i]).toBe(item));
+      expect(new Set(after.items.map((i) => i.key)).size).toBe(after.items.length);
+    }
+  });
+
+  test("a reply still being written is kept, though the server has not recorded it yet", () => {
+    const app = drop(show(prompted(), [...STREAMED.slice(0, 6), chunk("so far")]));
+    const after = state(catchUp(app, "s", { resumed: true, updates: TURN.slice(0, 2).flat(), end: at(8) }, T));
+    expect(after.items.at(-1)).toMatchObject({ kind: "assistant", text: "so far" });
+    expect(shape(after)).toEqual(shape(state(app)));
+    // It is not counted as complete: going on again starts before it.
+    expect(after.synced).toMatchObject({ cursor: at(8), following: false });
+    expect(after.synced!.items).toHaveLength(after.items.length - 1);
+  });
+
+  test("text with a hole in it is replaced by the recorded text, not kept or doubled", () => {
+    const app = drop(show(prompted(), [chunk("one ")]));
+    const live = show(app, [chunk("three")]); // "two " was sent while we were away
+    const after = state(catchUp(live, "s", { resumed: true, updates: [chunk("one two three")], end: at(7) }, T));
+    expect(after.items.at(-1)).toMatchObject({ text: "one two three" });
+    expect(after.items).toHaveLength(state(live).items.length);
+  });
+
+  test("a call that finished while the messages were on their way stays finished", () => {
+    const app = show(drop(show(prompted(), [call("c1")])), [done("c1", { rawOutput: "r1" })]);
+    const after = state(catchUp(app, "s", { resumed: true, updates: [call("c1")], end: at(7) }, T));
+    expect(after.tools["c1"]).toMatchObject({ status: "completed", output: "r1" });
+  });
+
+  test("nothing missed changes nothing on screen", () => {
+    const app = drop(opened());
+    const after = state(catchUp(app, "s", { resumed: true, updates: [], end: at(5) }, T));
+    after.items.forEach((item, i) => expect(item).toBe(state(app).items[i]!));
+    expect(after.items).toHaveLength(state(app).items.length);
+  });
+
+  test("messages that are not a continuation stand alone", () => {
+    const app = drop(show(prompted(), [chunk("partial")]));
+    const after = state(catchUp(app, "s", { resumed: false, updates: [user("summary"), chunk("newest")], end: at(3) }, T));
+    expect(shape(after)).toEqual(shape(fold([user("summary"), chunk("newest")])));
+  });
+
+  test("older messages loaded in between are part of what stays", () => {
+    const paged = prependHistory(setHistory(prompted(), "s", { hasMore: true, cursor: at(1) }), "s", [user("q0"), chunk("a0")], { hasMore: false, cursor: null }, T);
+    const after = state(catchUp(drop(paged), "s", { resumed: true, updates: TURN.flat(), end: at(11) }, T));
+    expect(after.items.slice(0, 2)).toMatchObject([{ text: "q0" }, { text: "a0" }]);
+    expect(shape(after)).toEqual(shape(state(show(paged, STREAMED))));
+  });
+
+  test("a turn seen from start to end is known to be complete", () => {
+    const { app, missed } = reachCheckpoint(show(prompted(), STREAMED), "s", { turn: "ended", cursor: at(11) });
+    expect(missed).toBe(false);
+    expect(state(app).synced).toMatchObject({ cursor: at(11), following: false });
+    expect(state(app).synced!.items).toBe(state(app).items);
+  });
+
+  test("the end of a turn not seen from its start is a sign that something was missed", () => {
+    const end = { turn: "ended", cursor: at(11) } as const;
+    // Another client's prompt; a connection lost halfway; messages in between that nobody sent us.
+    expect(reachCheckpoint(show(opened(), STREAMED), "s", end)).toMatchObject({ missed: true });
+    expect(reachCheckpoint(show(drop(prompted()), STREAMED), "s", end)).toMatchObject({ missed: true });
+    const later = reachCheckpoint(show(opened(), [user("q2")]), "s", { turn: "started", cursor: at(9) });
+    expect(later.missed).toBe(false);
+    expect(state(later.app).synced!.cursor).toEqual(at(5));
+    expect(reachCheckpoint(later.app, "s", end).missed).toBe(true);
+    expect(reachCheckpoint(emptyApp, "gone", end)).toEqual({ app: emptyApp, missed: false });
   });
 });

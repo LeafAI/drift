@@ -199,6 +199,23 @@ export function parseHistoryPosition(raw: unknown): HistoryPosition | null {
   return { hasMore: raw.hasMore && cursor !== null, cursor };
 }
 
+/**
+ * Where a session's history stands as a turn starts (told to the client whose
+ * prompt it is) and ends (told to everyone): `_cc.leafai/session/checkpoint`.
+ */
+export interface Checkpoint {
+  readonly turn: "started" | "ended";
+  readonly cursor: HistoryCursor;
+}
+
+export function parseCheckpoint(params: unknown): { sessionId: string; checkpoint: Checkpoint } | null {
+  if (!isRecord(params) || typeof params.sessionId !== "string") return null;
+  const cursor = parseHistoryCursor(params.cursor);
+  const { turn } = params;
+  if (!cursor || (turn !== "started" && turn !== "ended")) return null;
+  return { sessionId: params.sessionId, checkpoint: { turn, cursor } };
+}
+
 // ---- session updates ------------------------------------------------------------
 
 export type SessionUpdate =

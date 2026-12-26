@@ -14,11 +14,11 @@ import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
 import { RpcError } from "../acp/rpc";
-import { isRecord, type PermissionResolved, type SessionUpdate } from "../acp/types";
+import { isRecord, type Checkpoint, type PermissionResolved, type SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
   activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, setRemoving, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
-  prependHistory, setHistory, setHistoryLoading,
+  prependHistory, setHistory, setHistoryLoading, catchUp, lostTrack, reachCheckpoint,
   openSession, removeSession, setBusy, setModes, setThinkingLevel, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
@@ -231,6 +231,7 @@ export class Controller {
     });
     client = new AcpClient(socket, {
       onUpdate: (sid, u) => this.onUpdate(sid, u),
+      onCheckpoint: (sid, checkpoint) => this.onCheckpoint(sid, checkpoint),
       onQueueProgress: (sid, clientId, status, requestId) => this.setApp(app => queueProgress(app, sid, clientId, status, requestId)),
       onPermissionRequest: (req) => this.onPermission(req),
       ...(isSpeechSupported()
@@ -296,7 +297,7 @@ export class Controller {
     this.loadingSessions.clear();
     this.historyRequests.clear();
     this.closingSessions.clear();
-    this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0, ...(s.history && { history: { ...s.history, loading: false } })}]))}));
+    this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...lostTrack(s), queued: [], busy: false, pending: 0, ...(s.history && { history: { ...s.history, loading: false } })}]))}));
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
     if (wasOpen && code === CLOSE_SESSION_ENDED) {
@@ -444,6 +445,12 @@ export class Controller {
     }
     // Any update on a session still replaying pushes its "finished" deadline out.
     if (!this.loadingSessions.has(sessionId) && this.store.get().app.open[sessionId]?.replaying) this.armReplayTimer(sessionId);
+  }
+
+  private onCheckpoint(sessionId: string, checkpoint: Checkpoint): void {
+    const { app, missed } = reachCheckpoint(this.store.get().app, sessionId, checkpoint);
+    this.setApp(() => app);
+    if (missed) void this.load(sessionId, { activate: false, activeOnly: true });
   }
 
   private armReplayTimer(sessionId: string): void {
@@ -681,20 +688,38 @@ export class Controller {
     if (!client || this.loadingSessions.has(id) || this.closingSessions.has(id)) return;
     const token = Symbol(id);
     this.loadingSessions.set(id, token);
-    // A page of older history asked for before this load belongs to the transcript it replaces.
-    this.historyRequests.delete(id);
     const current = () => this.client === client && this.loadingSessions.get(id) === token;
     // Loading a session that is already on screen (after a reconnect, or once a turn
     // seen only in part has ended) must bring back everything that was showing, not
     // just the newest page: the server is told the oldest message we had.
-    const since = this.store.get().app.open[id]?.history?.cursor ?? null;
-    this.setApp(app => beginReplay(app, id, activate));
+    const shown = this.store.get().app.open[id];
+    const since = shown?.history?.cursor ?? null;
+    // What is on screen up to the last message known to be complete stays there, and only
+    // what came after it is asked for.
+    const after = client.supportsResume ? shown?.synced?.cursor ?? null : null;
+    if (after) this.setApp(app => activate ? activateSession(app, id) : app);
+    else {
+      // A page of older history asked for before belongs to the transcript this replaces.
+      this.historyRequests.delete(id);
+      this.setApp(app => beginReplay(app, id, activate));
+    }
     try {
       // A continuous stream might never leave a quiet gap for the replay timer.
       const replayFirst = options?.activeOnly === true &&
         this.store.get().app.sessions.some(s => s.id === id && s.running);
-      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly, replayFirst, { limit: HISTORY_PAGE, since });
+      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly, replayFirst, { limit: HISTORY_PAGE, since, after });
       if (!current()) return;
+      const messages = loaded.messages;
+      if (messages) {
+        if (!messages.resumed) this.historyRequests.delete(id);
+        this.setApp(app => {
+          const next = catchUp(setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null), id, messages, this.clock.now());
+          return messages.resumed ? next : setHistory(next, id, loaded.history ?? null);
+        });
+        if (activate) this.set({ error: null });
+        void this.refreshProviders(id);
+        return;
+      }
       this.setApp(app => setHistory(setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null), id, loaded.history ?? null));
       if (replayFirst) this.setApp(app => endReplay(app, id));
       else this.armReplayTimer(id);

@@ -37,13 +37,15 @@ class FakeServer {
   /** Opens the newest socket and answers initialize + session/list. */
   /** Whether `initialize` says the server can page history. Off by default: an older server. */
   pagesHistory = false;
+  /** Whether it can also send just what came after a message. */
+  resumes = false;
   async connect(sessions: unknown[] = [], idx = this.sockets.length - 1, queuePromotion = false) {
     const s = this.sockets[idx]!;
     s.handlers.onOpen();
     await tick();
     const meta = {
       ...(queuePromotion && { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", dequeue: "_cc.leafai/session/dequeue", progress: "_cc.leafai/session/queueProgress" } }),
-      ...(this.pagesHistory && { "cc.leafai/sessionHistory": { version: 1, limit: "cc.leafai/historyLimit", since: "cc.leafai/historySince", page: "_cc.leafai/session/history", maxLimit: 1000 } }),
+      ...(this.pagesHistory && { "cc.leafai/sessionHistory": { version: 1, limit: "cc.leafai/historyLimit", since: "cc.leafai/historySince", page: "_cc.leafai/session/history", maxLimit: 1000, ...(this.resumes && { inline: "cc.leafai/historyInline", after: "cc.leafai/historyAfter", checkpoints: "cc.leafai/historyCheckpoints" }) } }),
     };
     this.answer(s, "initialize", { protocolVersion: 1, ...(Object.keys(meta).length > 0 ? { agentCapabilities: { _meta: meta } } : {}) });
     await tick();
@@ -503,6 +505,92 @@ describe("paging history", () => {
     server.answer(server.last, HISTORY, { updates: "nope" });
     expect(await older).toBe(false);
     expect(state().app.open["s1"]!.history).toMatchObject({ failed: true, hasMore: true });
+  });
+});
+
+describe("going on after a lost connection", () => {
+  const at = (index: number) => ({ index, ts: "2026-01-01T00:00:00Z", digest: `d${index}` });
+  const say = (role: "user" | "agent", text: string) => ({ sessionUpdate: `${role}_message_chunk`, content: { type: "text", text } });
+  const loads = (server: FakeServer) => server.last.sent.filter((m) => m.method === "session/load");
+  const texts = (state: () => any) => state().app.open["s1"].items.map((i: any) => i.text);
+  const answer = (server: FakeServer, history: object) => server.answer(server.last, "session/load", { modes: null, _meta: { history: { hasMore: true, cursor: at(28), ...history } } });
+  const checkpoint = (server: FakeServer, turn: string, index: number) => server.push(server.last, "_cc.leafai/session/checkpoint", { sessionId: "s1", turn, cursor: at(index) });
+
+  async function opened() {
+    const r = rig(); r.server.pagesHistory = r.server.resumes = true; r.c.start();
+    await r.server.connect([SESSION]);
+    const loading = r.c.load("s1"); await tick();
+    answer(r.server, { resumed: false, updates: [say("user", "q1"), say("agent", "a1")], end: at(59) });
+    await loading;
+    return r;
+  }
+  async function reconnect(r: Awaited<ReturnType<typeof opened>>) {
+    r.server.last.handlers.onClose(1006, "");
+    r.clock.advance(500);
+    await r.server.connect([SESSION], 1);
+  }
+
+  test("opening asks for the newest page only, in the response", async () => {
+    const { server, state } = await opened();
+    expect(server.last.sent[0].params._meta["cc.leafai/historyCheckpoints"]).toBe(true);
+    expect(loads(server)[0].params._meta).toEqual({ "cc.leafai/historyLimit": HISTORY_PAGE, "cc.leafai/historyInline": true });
+    expect(texts(state)).toEqual(["q1", "a1"]);
+    expect(state().app.open["s1"]).toMatchObject({ replaying: false, history: { hasMore: true, cursor: at(28) } });
+  });
+
+  test("reconnecting asks only for what came after the last message, and never blanks the page", async () => {
+    const r = await opened();
+    const shown = r.state().app.open["s1"]!.items;
+    await reconnect(r);
+    expect(loads(r.server)[0].params._meta).toMatchObject({ "cc.leafai/historyAfter": at(59) });
+    expect(r.state().app.open["s1"]).toMatchObject({ replaying: false });
+    expect(r.state().app.open["s1"]!.items).toEqual(shown);
+    answer(r.server, { resumed: true, cursor: at(60), updates: [say("user", "q2"), say("agent", "a2")], end: at(61) });
+    await tick();
+    expect(texts(r.state)).toEqual(["q1", "a1", "q2", "a2"]);
+    shown.forEach((item, i) => expect(r.state().app.open["s1"]!.items[i]).toBe(item));
+    // Where the loaded part begins has not moved: paging back goes on from there.
+    expect(r.state().app.open["s1"]!.history).toMatchObject({ hasMore: true, cursor: at(28) });
+  });
+
+  test("a turn cut off halfway goes on from its prompt", async () => {
+    const r = await opened();
+    void r.c.send("s1", "q2"); await tick();
+    checkpoint(r.server, "started", 60);
+    r.server.push(r.server.last, "session/update", chunk("s1", "half"));
+    await reconnect(r);
+    expect(loads(r.server)[0].params._meta["cc.leafai/historyAfter"]).toEqual(at(60));
+    answer(r.server, { resumed: true, updates: [say("agent", "half and the rest")], end: at(61) });
+    await tick();
+    expect(texts(r.state)).toEqual(["q1", "a1", "q2", "half and the rest"]);
+  });
+
+  test("a message that is gone falls back to the newest page", async () => {
+    const r = await opened();
+    await reconnect(r);
+    answer(r.server, { resumed: false, cursor: at(2), updates: [say("agent", "summary")], end: at(9) });
+    await tick();
+    expect(texts(r.state)).toEqual(["summary"]);
+    expect(r.state().app.open["s1"]!.history).toMatchObject({ cursor: at(2) });
+  });
+
+  test("a turn seen only in part is completed when it ends", async () => {
+    const r = await opened();
+    r.server.push(r.server.last, "session/update", chunk("s1", " tail of someone else's turn"));
+    checkpoint(r.server, "ended", 61);
+    await tick();
+    expect(loads(r.server)).toHaveLength(2);
+    expect(loads(r.server)[1].params._meta["cc.leafai/historyAfter"]).toEqual(at(59));
+  });
+
+  test("a turn followed from start to end needs no loading", async () => {
+    const r = await opened();
+    void r.c.send("s1", "q2"); await tick();
+    checkpoint(r.server, "started", 60);
+    r.server.push(r.server.last, "session/update", chunk("s1", "a2"));
+    checkpoint(r.server, "ended", 61);
+    await tick();
+    expect(loads(r.server)).toHaveLength(1);
   });
 });
 
