@@ -46,6 +46,9 @@ after adding one. A turn that did not complete is shown as `ERR`, not `FAIL`.
 DRIFT_PROVIDER=sonnet56 ./run_tbench.sh [task...]
 ```
 
+If the Docker VM cannot reach the registry quickly, load the images through a host proxy
+first with `pull_images.sh`.
+
 If GitHub is slow from inside containers, set `DRIFT_CONTAINER_PROXY` to a proxy they can
 reach; it is given to the verifiers only.
 

@@ -21,7 +21,8 @@ from typing import Any
 
 
 # The x86_64 build was seen to die with SIGSEGV in about 3% of launches under
-# qemu user emulation (Docker on Apple Silicon); cause not yet known.
+# qemu user emulation (Docker on Apple Silicon), but in none of 400,000 launches
+# on native x86_64, so this only works around the emulated environment.
 MAX_STARTUP_RESTARTS = 3
 
 
