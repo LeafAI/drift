@@ -17,6 +17,9 @@ history, exactly as before.
   "version": 1,
   "limit": "cc.leafai/historyLimit",
   "since": "cc.leafai/historySince",
+  "inline": "cc.leafai/historyInline",
+  "after": "cc.leafai/historyAfter",
+  "checkpoints": "cc.leafai/historyCheckpoints",
   "page": "_cc.leafai/session/history",
   "maxLimit": 1000
 }
@@ -74,6 +77,49 @@ cursor of the oldest message it has:
 
 The page then reaches back at least to that message, however many were added
 since. If that message is no longer in the history, the newest page is returned.
+
+## Going on after a lost connection
+
+A client that was cut off can keep what it shows and ask only for what it
+missed, by naming the newest message it has:
+
+```json
+"_meta": { "cc.leafai/historyLimit": 32, "cc.leafai/historyInline": true,
+           "cc.leafai/historyAfter": { "index": 499, "ts": "…", "digest": "…" } }
+```
+
+`historyInline` puts the messages in the response instead of streaming them, so
+they cannot be confused with a turn that is running. It is required with
+`historyAfter`, and can be used without it. `_meta.history` then also holds:
+
+- `updates`: the messages, as `session/update` payloads, oldest first.
+- `end`: the cursor of the newest message in the session. Name it next time.
+- `resumed`: `true` if `updates` is exactly what came after the named message
+  (possibly nothing). `false` if that message is gone or more than `maxLimit`
+  messages followed it: `updates` is then the newest page and replaces what the
+  client shows.
+
+A reply that is still being written is not in the history yet, so `updates` can
+end before text the client has already received.
+
+### Knowing the newest message
+
+Live updates do not say which message they belong to. A client that sends
+`_meta["cc.leafai/historyCheckpoints"] = true` on `initialize` is notified:
+
+```json
+{ "method": "_cc.leafai/session/checkpoint",
+  "params": { "sessionId": "…", "turn": "started", "cursor": { … } } }
+```
+
+- `started`: sent to the client whose prompt it is, once the prompt is recorded.
+- `ended`: sent to every client of the session, after the last text of the turn.
+
+A client that saw a turn start right after the newest message it knew, and then
+end, has all of it: `cursor` is its new newest message. One that sees only the
+end has missed something, and can load with `historyAfter`. Turns started by the
+server itself (a scheduled wakeup, a background report) send no checkpoints; they
+are picked up by the next load.
 
 ## Fetching the page before
 

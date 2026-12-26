@@ -11,10 +11,13 @@ import type { ClientToolDefinition } from "../lib/tts";
 import { RpcConnection, RpcError } from "./rpc";
 import {
   isRecord,
+  parseCheckpoint,
+  parseHistoryCursor,
   parseHistoryPosition,
   parseModes,
   parseSessionList,
   parseSessionUpdate,
+  type Checkpoint,
   type HistoryCursor,
   type HistoryPosition,
   type ModeState,
@@ -33,6 +36,7 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 export interface ClientEvents {
   /** A parsed `session/update`. Unknown kinds are not delivered. */
   onUpdate(sessionId: string, update: SessionUpdate): void;
+  onCheckpoint?(sessionId: string, checkpoint: Checkpoint): void;
   /**
    * The server asked a question that needs an answer from the user
    * (`session/request_permission`). Resolve with the ACP outcome, or reject to
@@ -92,6 +96,16 @@ export interface LoadedSession {
   readonly thinkingLevel?: ThinkingLevel | null;
   /** Present when the server replayed only the end of the history. */
   readonly history?: HistoryPosition;
+  /** Present when the server put the messages in the response. */
+  readonly messages?: LoadedMessages;
+}
+
+/** Messages of a session, and how to ask for the ones that come after them. */
+export interface LoadedMessages {
+  /** These follow the message that was named; otherwise they are the newest page. */
+  readonly resumed: boolean;
+  readonly updates: readonly SessionUpdate[];
+  readonly end: HistoryCursor | null;
 }
 
 /** The part of its history a `session/load` asks for. */
@@ -100,6 +114,8 @@ export interface HistoryRequest {
   readonly limit: number;
   /** ...and however many more it takes to reach back to this one, which is already on screen. */
   readonly since?: HistoryCursor | null;
+  /** The newest message already here: send only what came after it. Needs `supportsResume`. */
+  readonly after?: HistoryCursor | null;
 }
 
 /** One page of older history, in the order it happened. */
@@ -110,6 +126,10 @@ export interface HistoryPage extends HistoryPosition {
 const HISTORY_METHOD = "_cc.leafai/session/history";
 const HISTORY_LIMIT_KEY = "cc.leafai/historyLimit";
 const HISTORY_SINCE_KEY = "cc.leafai/historySince";
+const HISTORY_INLINE_KEY = "cc.leafai/historyInline";
+const HISTORY_AFTER_KEY = "cc.leafai/historyAfter";
+const HISTORY_CHECKPOINTS_KEY = "cc.leafai/historyCheckpoints";
+const CHECKPOINT_METHOD = "_cc.leafai/session/checkpoint";
 
 export interface ConfiguredProvider {
   readonly name: string;
@@ -407,12 +427,21 @@ export type ProviderSetInput =
       readonly baseUrl?: string;
     };
 
+function parseUpdates(sessionId: string, raw: readonly unknown[]): SessionUpdate[] {
+  return raw.flatMap((update) => {
+    const parsed = parseSessionUpdate({ sessionId, update });
+    return parsed ? [parsed.update] : [];
+  });
+}
+
 export class AcpClient {
   private readonly rpc: RpcConnection;
   supportsQueuePromotion = false;
   supportsQueueDequeue = false;
   /** The server can replay just the end of a session and page back through the rest. */
   supportsHistoryPaging = false;
+  /** The server can send what came after a message, and says which message we have reached. */
+  supportsResume = false;
   attachmentCapabilities: AttachmentCapabilities = noAttachments;
 
   constructor(
@@ -445,7 +474,7 @@ export class AcpClient {
     const response = await this.rpc.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
-      ...(hasTools ? { _meta: { clientTools: this.events.clientTools } } : {}),
+      _meta: { [HISTORY_CHECKPOINTS_KEY]: true, ...(hasTools && { clientTools: this.events.clientTools }) },
     });
     const capabilities = isRecord(response) && isRecord(response.agentCapabilities) ? response.agentCapabilities : {};
     const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
@@ -454,6 +483,8 @@ export class AcpClient {
     this.supportsQueueDequeue = isRecord(queue) && queue.dequeue === "_cc.leafai/session/dequeue" && queue.progress === "_cc.leafai/session/queueProgress";
     const history = meta["cc.leafai/sessionHistory"];
     this.supportsHistoryPaging = isRecord(history) && history.page === HISTORY_METHOD && history.limit === HISTORY_LIMIT_KEY;
+    this.supportsResume = this.supportsHistoryPaging && isRecord(history) && history.inline === HISTORY_INLINE_KEY
+      && history.after === HISTORY_AFTER_KEY && history.checkpoints === HISTORY_CHECKPOINTS_KEY;
     const prompt = isRecord(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {};
     this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
@@ -506,14 +537,20 @@ export class AcpClient {
         ...(activeOnly && { "cc.leafai/activeOnly": true }),
         ...(replayFirst && { "cc.leafai/replayBeforeResponse": true }),
         ...(paged && { [HISTORY_LIMIT_KEY]: paged.limit }),
-        ...(paged?.since && { [HISTORY_SINCE_KEY]: paged.since }),
+        ...(paged?.since && !this.supportsResume && { [HISTORY_SINCE_KEY]: paged.since }),
+        ...(paged && this.supportsResume && { [HISTORY_INLINE_KEY]: true }),
+        ...(paged?.after && this.supportsResume && { [HISTORY_AFTER_KEY]: paged.after }),
       } }),
     });
-    const position = isRecord(r) && isRecord(r._meta) ? parseHistoryPosition(r._meta.history) : null;
+    const raw = isRecord(r) && isRecord(r._meta) ? r._meta.history : null;
+    const position = parseHistoryPosition(raw);
+    const messages: LoadedMessages | null = isRecord(raw) && Array.isArray(raw.updates)
+      ? { resumed: raw.resumed === true, updates: parseUpdates(id, raw.updates), end: parseHistoryCursor(raw.end) } : null;
     return {
       modes: isRecord(r) ? parseModes(r.modes) : null,
       ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}),
       ...(position && { history: position }),
+      ...(messages && { messages }),
     };
   }
 
@@ -522,12 +559,7 @@ export class AcpClient {
     const r = await this.rpc.request(HISTORY_METHOD, { sessionId, before, limit });
     const position = parseHistoryPosition(r);
     if (!isRecord(r) || !position || !Array.isArray(r.updates)) throw new Error("malformed session history response");
-    const updates: SessionUpdate[] = [];
-    for (const update of r.updates) {
-      const parsed = parseSessionUpdate({ sessionId, update });
-      if (parsed) updates.push(parsed.update);
-    }
-    return { ...position, updates };
+    return { ...position, updates: parseUpdates(sessionId, r.updates) };
   }
 
   /** Sends a prompt and resolves when the turn ends. */
@@ -855,6 +887,11 @@ export class AcpClient {
           (status === "started" || (status === "queued" && typeof request_id === "string"))) {
         this.events.onQueueProgress?.(sessionId, client_id, status, typeof request_id === "string" ? request_id : null);
       }
+      return;
+    }
+    if (method === CHECKPOINT_METHOD) {
+      const parsed = parseCheckpoint(params);
+      if (parsed) this.events.onCheckpoint?.(parsed.sessionId, parsed.checkpoint);
       return;
     }
     if (method !== "session/update") return; // unknown notifications are ignored

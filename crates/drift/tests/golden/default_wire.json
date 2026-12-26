@@ -45,6 +45,9 @@
               "version": 1,
               "limit": "cc.leafai/historyLimit",
               "since": "cc.leafai/historySince",
+              "inline": "cc.leafai/historyInline",
+              "after": "cc.leafai/historyAfter",
+              "checkpoints": "cc.leafai/historyCheckpoints",
               "page": "_cc.leafai/session/history",
               "maxLimit": 1000
             }
@@ -646,6 +649,9 @@
               "version": 1,
               "limit": "cc.leafai/historyLimit",
               "since": "cc.leafai/historySince",
+              "inline": "cc.leafai/historyInline",
+              "after": "cc.leafai/historyAfter",
+              "checkpoints": "cc.leafai/historyCheckpoints",
               "page": "_cc.leafai/session/history",
               "maxLimit": 1000
             }
@@ -1731,6 +1737,9 @@
               "version": 1,
               "limit": "cc.leafai/historyLimit",
               "since": "cc.leafai/historySince",
+              "inline": "cc.leafai/historyInline",
+              "after": "cc.leafai/historyAfter",
+              "checkpoints": "cc.leafai/historyCheckpoints",
               "page": "_cc.leafai/session/history",
               "maxLimit": 1000
             }
@@ -2669,6 +2678,9 @@
               "version": 1,
               "limit": "cc.leafai/historyLimit",
               "since": "cc.leafai/historySince",
+              "inline": "cc.leafai/historyInline",
+              "after": "cc.leafai/historyAfter",
+              "checkpoints": "cc.leafai/historyCheckpoints",
               "page": "_cc.leafai/session/history",
               "maxLimit": 1000
             }

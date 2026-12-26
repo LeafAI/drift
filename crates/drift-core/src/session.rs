@@ -780,7 +780,7 @@ impl SessionManager {
         range: HistoryRange<'_>,
         limit: usize,
     ) -> Result<HistoryPage, CoreError> {
-        use crate::history::{locate, window, window_reaching};
+        use crate::history::{cursor_at, locate, window, window_after, window_reaching};
         let sessions = self.sessions.read().await;
         let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         let (messages, times) = (&session.messages, &session.message_times);
@@ -795,12 +795,24 @@ impl SessionManager {
                 Some(reach) => window_reaching(messages, times, limit, reach),
                 None => window(messages, times, messages.len(), limit),
             },
+            HistoryRange::After(cursor) => locate(messages, times, cursor)
+                .and_then(|known| window_after(messages, times, known, limit))
+                .ok_or(CoreError::HistoryCursorNotFound)?,
         };
         Ok(HistoryPage {
             messages: messages[window.start..window.end].to_vec(),
             window,
+            end: cursor_at(messages, times, messages.len().wrapping_sub(1)),
             total: messages.len(),
         })
+    }
+
+    /// Names the newest message of `id`. `None` without a session or a message.
+    pub async fn history_end(&self, id: &SessionId) -> Option<crate::history::HistoryCursor> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id)?;
+        let last = session.messages.len().checked_sub(1)?;
+        crate::history::cursor_at(&session.messages, &session.message_times, last)
     }
 
     /// Removes a session from the IN-MEMORY map only. Errors if the session
