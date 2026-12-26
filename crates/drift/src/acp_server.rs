@@ -1047,7 +1047,8 @@ fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messag
 /// process cwd would describe whichever directory the server happened to
 /// start in. See [`session_project_layout`].
 pub(crate) fn project_layout(dir: &std::path::Path) -> String {
-    let mut lines = vec!["<project_layout>".to_string()];
+    let mut lines =
+        vec!["<project_layout>".to_string(), format!("Working directory: {}", dir.display())];
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut dirs: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         dirs.sort_by_key(|e| e.file_name());
@@ -14225,6 +14226,7 @@ mod tests {
         // rather than failing, so prompt construction never errors.
         let unknown = session_project_layout(&state, &DriftSessionId("nope".into())).await;
         assert!(unknown.starts_with("<project_layout>") && unknown.ends_with("</project_layout>"));
+        assert!(la.contains(&format!("Working directory: {}", a.path().display())), "{la}");
     }
 
     #[tokio::test]
