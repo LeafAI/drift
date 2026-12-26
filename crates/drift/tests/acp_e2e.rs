@@ -4224,10 +4224,10 @@ async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
     let _ = child.kill().await;
 }
 
-/// Proves `provider/set` is exclusively session-scoped: switching session
+/// Proves `_cc.leafai/provider/set` is exclusively session-scoped: switching session
 /// A's provider must route session A's subsequent turns to the new mock
 /// server (and report the new model/key suffix via `/metadata`), while
-/// session B -- never targeted by `provider/set` -- keeps using the
+/// session B -- never targeted by `_cc.leafai/provider/set` -- keeps using the
 /// original configured provider and its original model/key suffix
 /// entirely untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4270,7 +4270,7 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
     send(
         &mut stdin,
         11,
-        "provider/set",
+        "_cc.leafai/provider/set",
         json!({
             "sessionId": session_a,
             "providerType": "zhipu",
@@ -4282,7 +4282,7 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
     .await;
     let set_result: Value = read_until(&mut reader, |v, _| {
         if v.get("id") == Some(&json!(11)) {
-            assert!(v.get("error").is_none(), "provider/set must succeed: {v}");
+            assert!(v.get("error").is_none(), "_cc.leafai/provider/set must succeed: {v}");
             return v.get("result").cloned();
         }
         None
@@ -4307,7 +4307,7 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
     assert_eq!(a_parsed["model"], "switched-model");
     assert_eq!(a_parsed["apiKeySuffix"], "zz99");
 
-    // Session B, never targeted by provider/set, must still reach the
+    // Session B, never targeted by _cc.leafai/provider/set, must still reach the
     // original mock server with the original configured model/key suffix.
     seed_turn(&mut stdin, &mut reader, &session_b, 14, "hi from session b").await;
     assert!(

@@ -36,6 +36,17 @@ refuses to start when `web.auth.users` is set.
 - If you gate a function behind a feature, make sure the default build does not warn about
   dead code (CI runs clippy with `-D warnings`).
 
+## Protocol names
+
+ACP reserves every method name for itself except those that start with an underscore, and
+every top-level field of its types. So:
+
+- A method or notification drift adds is called `_cc.leafai/<group>/<name>`.
+- Extra data on a protocol message goes in `_meta`, under a `cc.leafai/<name>` key, and is
+  opt-in: a client that does not send it sees no change.
+- Advertise it in `initialize` (`agentCapabilities._meta`), and let clients check before they
+  use it: a server does not answer a method it does not know.
+
 ## Before you say you are done
 
 Run these from the repo root, on the **stable** toolchain (nightly fails on `branches`, a

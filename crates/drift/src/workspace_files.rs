@@ -1,5 +1,5 @@
-//! ACP extension methods for browsing the session working directory (`workspace/list_dir`)
-//! and reading file contents (`workspace/read_file`) from the web UI.
+//! ACP extension methods for browsing the session working directory (`_cc.leafai/workspace/list_dir`)
+//! and reading file contents (`_cc.leafai/workspace/read_file`) from the web UI.
 //!
 //! Every path is strictly confined to the session's `cwd` (or process `current_dir`
 //! when the session has none) via canonicalization and prefix verification.
@@ -15,13 +15,27 @@ use tracing::warn;
 
 use crate::acp_server::ServerState;
 
-pub(crate) const WORKSPACE_LIST_DIR_METHOD: &str = "workspace/list_dir";
-pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
-pub(crate) const SESSION_PLAN_METHOD: &str = "session/plan";
-pub(crate) const SESSION_SCHEDULER_METHOD: &str = "session/scheduler";
-pub(crate) const WORKSPACE_INVENTORY_METHOD: &str = "workspace/inventory";
-pub(crate) const WORKSPACE_PROJECT_DIRS_METHOD: &str = "workspace/project_dirs";
-pub(crate) const WORKSPACE_PROJECT_MKDIR_METHOD: &str = "workspace/project_mkdir";
+pub(crate) const WORKSPACE_LIST_DIR_METHOD: &str = "_cc.leafai/workspace/list_dir";
+pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "_cc.leafai/workspace/read_file";
+pub(crate) const SESSION_PLAN_METHOD: &str = "_cc.leafai/session/plan";
+pub(crate) const SESSION_SCHEDULER_METHOD: &str = "_cc.leafai/session/scheduler";
+pub(crate) const WORKSPACE_INVENTORY_METHOD: &str = "_cc.leafai/workspace/inventory";
+pub(crate) const WORKSPACE_PROJECT_DIRS_METHOD: &str = "_cc.leafai/workspace/project_dirs";
+pub(crate) const WORKSPACE_PROJECT_MKDIR_METHOD: &str = "_cc.leafai/workspace/project_mkdir";
+
+/// Whether [`handle_dispatch`] answers `method`.
+pub(crate) fn is_workspace_method(method: &str) -> bool {
+    matches!(
+        method,
+        WORKSPACE_LIST_DIR_METHOD
+            | WORKSPACE_READ_FILE_METHOD
+            | SESSION_PLAN_METHOD
+            | SESSION_SCHEDULER_METHOD
+            | WORKSPACE_INVENTORY_METHOD
+            | WORKSPACE_PROJECT_DIRS_METHOD
+            | WORKSPACE_PROJECT_MKDIR_METHOD
+    )
+}
 
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_PROJECT_DIR_ENTRIES: usize = 150;
@@ -555,7 +569,7 @@ async fn list_project_dirs_inner(root: &Path, path: &str) -> Result<ProjectDirsR
     })
 }
 
-/// The public browsing surface is deliberately narrower than workspace/list_dir.
+/// The public browsing surface is deliberately narrower than _cc.leafai/workspace/list_dir.
 /// Host-only clients may browse beneath the serving process's workspace; signed-in
 /// users need an already-owned session and may browse *within its project root*.
 /// A typed absolute path is still accepted for newly created projects, but the

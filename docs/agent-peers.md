@@ -391,7 +391,7 @@ agent_prompt according to the required capabilities. The human-facing
 ## Session thinking level (ACP)
 
 For providers/models with native thinking controls, session/new, session/load and
-session/resume advertise _meta.thinkingLevel; provider/list reports
+session/resume advertise _meta.thinkingLevel; _cc.leafai/provider/list reports
 active.thinkingLevel. Set it via the standard session/set_config_option:
 
     {"sessionId":"SID","configId":"reasoning_effort","value":"high"}

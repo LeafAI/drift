@@ -272,7 +272,7 @@ function parseSkippedCandidate(value: unknown): SkippedProjectCandidate {
 
 export function parseDiscoverProjectsResult(value: unknown): DiscoverProjectsResult {
   if (!isRecord(value) || !Array.isArray(value.candidates) || !Array.isArray(value.skipped)) {
-    throw new Error("malformed project/discover response");
+    throw new Error("malformed _cc.leafai/project/discover response");
   }
   const candidates = value.candidates.map((item): DiscoveredProjectCandidate => {
     if (
@@ -282,7 +282,7 @@ export function parseDiscoverProjectsResult(value: unknown): DiscoverProjectsRes
       typeof item.sessionCount !== "number" ||
       typeof item.alreadyRegistered !== "boolean"
     ) {
-      throw new Error("malformed project/discover candidate");
+      throw new Error("malformed _cc.leafai/project/discover candidate");
     }
     return {
       canonicalDir: item.canonicalDir,
@@ -300,7 +300,7 @@ export function parseDiscoverProjectsResult(value: unknown): DiscoverProjectsRes
 
 export function parseImportProjectsResult(value: unknown): ImportProjectsResult {
   if (!isRecord(value) || !Array.isArray(value.imported) || !Array.isArray(value.skipped)) {
-    throw new Error("malformed project/import response");
+    throw new Error("malformed _cc.leafai/project/import response");
   }
   const imported = value.imported.map((item): ImportedProjectItem => {
     if (
@@ -308,7 +308,7 @@ export function parseImportProjectsResult(value: unknown): ImportProjectsResult 
       typeof item.created !== "boolean" ||
       typeof item.associatedSessions !== "number"
     ) {
-      throw new Error("malformed project/import entry");
+      throw new Error("malformed _cc.leafai/project/import entry");
     }
     return {
       project: parseProjectRecord(item.project),
@@ -331,7 +331,7 @@ export interface ProjectDirResult {
 
 export function parseProjectDirResult(value: unknown): ProjectDirResult {
   if (!isRecord(value) || typeof value.root !== "string" || typeof value.path !== "string" || !Array.isArray(value.entries))
-    throw new Error("malformed workspace/project_dirs response");
+    throw new Error("malformed _cc.leafai/workspace/project_dirs response");
   const entries = value.entries.flatMap((e): ProjectDirResult["entries"][number][] =>
     isRecord(e) && typeof e.name === "string" && typeof e.path === "string" ? [{name:e.name,path:e.path}] : []);
   return { root: value.root, path: value.path, entries, truncated: value.truncated === true };
@@ -358,7 +358,7 @@ export interface WorkspaceInventory {
 /** Strictly accept display-safe metadata; never expose arbitrary RPC properties. */
 export function parseWorkspaceInventory(value: unknown): WorkspaceInventory {
   if (!isRecord(value) || !Array.isArray(value.skills) || !Array.isArray(value.mcpServers) || !Array.isArray(value.peers))
-    throw new Error("malformed workspace/inventory response");
+    throw new Error("malformed _cc.leafai/workspace/inventory response");
   const skills = value.skills.flatMap((v): WorkspaceInventory["skills"][number][] =>
     isRecord(v) && typeof v.name === "string" && typeof v.source === "string" ? [{ name: v.name, source: v.source }] : []);
   const mcpServers = value.mcpServers.flatMap((v): WorkspaceInventory["mcpServers"][number][] =>
@@ -600,8 +600,8 @@ export class AcpClient {
   }
 
   async listProviders(sessionId?: string): Promise<ProviderListResult> {
-    const r = await this.rpc.request("provider/list", sessionId ? { sessionId } : {});
-    if (!isRecord(r)) throw new Error("malformed provider/list response");
+    const r = await this.rpc.request("_cc.leafai/provider/list", sessionId ? { sessionId } : {});
+    if (!isRecord(r)) throw new Error("malformed _cc.leafai/provider/list response");
     const rawList = Array.isArray(r.providers) ? r.providers : [];
     const providers: ConfiguredProvider[] = [];
     for (const p of rawList) {
@@ -629,7 +629,7 @@ export class AcpClient {
   }
 
   async setProvider(params: ProviderSetInput): Promise<{ providerType: string; model: string }> {
-    const r = await this.rpc.request("provider/set", params);
+    const r = await this.rpc.request("_cc.leafai/provider/set", params);
     if (!isRecord(r)) return { providerType: "", model: "" };
     return {
       providerType: typeof r.providerType === "string" ? r.providerType : "",
@@ -646,16 +646,16 @@ export class AcpClient {
   }
 
   async listProjects(includeArchived = false): Promise<ProjectRecord[]> {
-    const response = await this.rpc.request("project/list", { includeArchived });
+    const response = await this.rpc.request("_cc.leafai/project/list", { includeArchived });
     if (!isRecord(response) || !Array.isArray(response.projects)) {
-      throw new Error("malformed project/list response");
+      throw new Error("malformed _cc.leafai/project/list response");
     }
     return response.projects.map(parseProjectRecord);
   }
 
   async getProject(id: string): Promise<ProjectRecord> {
-    const response = await this.rpc.request("project/get", { id });
-    if (!isRecord(response)) throw new Error("malformed project/get response");
+    const response = await this.rpc.request("_cc.leafai/project/get", { id });
+    if (!isRecord(response)) throw new Error("malformed _cc.leafai/project/get response");
     return parseProjectRecord(response.project);
   }
 
@@ -664,8 +664,8 @@ export class AcpClient {
     name?: string;
     description?: string;
   }): Promise<ProjectRecord> {
-    const response = await this.rpc.request("project/create", input);
-    if (!isRecord(response)) throw new Error("malformed project/create response");
+    const response = await this.rpc.request("_cc.leafai/project/create", input);
+    if (!isRecord(response)) throw new Error("malformed _cc.leafai/project/create response");
     return parseProjectRecord(response.project);
   }
 
@@ -679,38 +679,38 @@ export class AcpClient {
       config?: ProjectConfig;
     },
   ): Promise<ProjectRecord> {
-    const response = await this.rpc.request("project/update", { id, ...patch });
-    if (!isRecord(response)) throw new Error("malformed project/update response");
+    const response = await this.rpc.request("_cc.leafai/project/update", { id, ...patch });
+    if (!isRecord(response)) throw new Error("malformed _cc.leafai/project/update response");
     return parseProjectRecord(response.project);
   }
 
   async discoverProjects(): Promise<DiscoverProjectsResult> {
-    const response = await this.rpc.request("project/discover", {});
+    const response = await this.rpc.request("_cc.leafai/project/discover", {});
     return parseDiscoverProjectsResult(response);
   }
 
   async importProjects(directories: string[]): Promise<ImportProjectsResult> {
-    const response = await this.rpc.request("project/import", { directories });
+    const response = await this.rpc.request("_cc.leafai/project/import", { directories });
     return parseImportProjectsResult(response);
   }
 
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
-    const response = await this.rpc.request("workspace/project_mkdir", {
+    const response = await this.rpc.request("_cc.leafai/workspace/project_mkdir", {
       ...(sessionId ? { sessionId } : {}), path, name,
     });
     if (!isRecord(response) || typeof response.root !== "string" || typeof response.path !== "string")
-      throw new Error("malformed workspace/project_mkdir response");
+      throw new Error("malformed _cc.leafai/workspace/project_mkdir response");
     return { root: response.root, path: response.path };
   }
 
   async listProjectDirs(sessionId: string | null, path = ""): Promise<ProjectDirResult> {
     const params = { ...(sessionId ? { sessionId } : {}), path };
-    return parseProjectDirResult(await this.rpc.request("workspace/project_dirs", params));
+    return parseProjectDirResult(await this.rpc.request("_cc.leafai/workspace/project_dirs", params));
   }
 
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
-    const r = await this.rpc.request("workspace/list_dir", { sessionId, path });
-    if (!isRecord(r)) throw new Error("malformed workspace/list_dir response");
+    const r = await this.rpc.request("_cc.leafai/workspace/list_dir", { sessionId, path });
+    if (!isRecord(r)) throw new Error("malformed _cc.leafai/workspace/list_dir response");
     const rawEntries = Array.isArray(r.entries) ? r.entries : [];
     const entries: WorkspaceEntry[] = [];
     for (const e of rawEntries) {
@@ -731,8 +731,8 @@ export class AcpClient {
   }
 
   async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
-    const r = await this.rpc.request("workspace/read_file", { sessionId, path });
-    if (!isRecord(r)) throw new Error("malformed workspace/read_file response");
+    const r = await this.rpc.request("_cc.leafai/workspace/read_file", { sessionId, path });
+    if (!isRecord(r)) throw new Error("malformed _cc.leafai/workspace/read_file response");
     const mimeType = typeof r.mimeType === "string" ? r.mimeType : undefined;
     const encoding = r.encoding === "base64" || r.encoding === "utf8" ? r.encoding : undefined;
     return {
@@ -748,12 +748,12 @@ export class AcpClient {
 
   async getWorkspaceInventory(sessionId?: string | null): Promise<WorkspaceInventory> {
     const params = sessionId ? { sessionId } : {};
-    return parseWorkspaceInventory(await this.rpc.request("workspace/inventory", params));
+    return parseWorkspaceInventory(await this.rpc.request("_cc.leafai/workspace/inventory", params));
   }
 
   async getScheduler(sessionId: string): Promise<ScheduledTimer[]> {
-    const result = await this.rpc.request("session/scheduler", { sessionId });
-    if (!isRecord(result) || !Array.isArray(result.timers)) throw new Error("malformed session/scheduler response");
+    const result = await this.rpc.request("_cc.leafai/session/scheduler", { sessionId });
+    if (!isRecord(result) || !Array.isArray(result.timers)) throw new Error("malformed _cc.leafai/session/scheduler response");
     return result.timers.flatMap((item): ScheduledTimer[] => {
       if (!isRecord(item) || typeof item.id !== "string" || typeof item.reason !== "string") return [];
       return [{
@@ -768,8 +768,8 @@ export class AcpClient {
   }
 
   async listWorkspaceSchedules(limit = 100): Promise<unknown[]> {
-    const r = await this.rpc.request("workspace/schedule_list", { limit });
-    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/schedule_list response");
+    const r = await this.rpc.request("_cc.leafai/workspace/schedule_list", { limit });
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed _cc.leafai/workspace/schedule_list response");
     return r.items;
   }
 
@@ -784,7 +784,7 @@ export class AcpClient {
     nextRunAt?: string | null;
     misfirePolicy?: string;
   }): Promise<unknown> {
-    return this.rpc.request("workspace/schedule_create", input);
+    return this.rpc.request("_cc.leafai/workspace/schedule_create", input);
   }
 
   async updateWorkspaceSchedule(input: {
@@ -798,25 +798,25 @@ export class AcpClient {
     lastRunAt?: string | null;
     misfirePolicy?: "fire_once" | "skip" | "catch_up";
   }): Promise<unknown> {
-    return this.rpc.request("workspace/schedule_update", input);
+    return this.rpc.request("_cc.leafai/workspace/schedule_update", input);
   }
 
   async triggerWorkspaceSchedule(scheduleId: string, occurrenceKey: string): Promise<unknown> {
-    return this.rpc.request("workspace/schedule_trigger", { scheduleId, occurrenceKey });
+    return this.rpc.request("_cc.leafai/workspace/schedule_trigger", { scheduleId, occurrenceKey });
   }
 
   async listWorkspaceScheduleRuns(scheduleId?: string, limit = 100): Promise<unknown[]> {
     const params: Record<string, unknown> = { limit };
     if (scheduleId) params.scheduleId = scheduleId;
-    const r = await this.rpc.request("workspace/schedule_runs_list", params);
-    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/schedule_runs_list response");
+    const r = await this.rpc.request("_cc.leafai/workspace/schedule_runs_list", params);
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed _cc.leafai/workspace/schedule_runs_list response");
     return r.items;
   }
 
   async recoverWorkspaceScheduleRuns(): Promise<{ recoveredUnknown: number }> {
-    const r = await this.rpc.request("workspace/schedule_recover", {});
+    const r = await this.rpc.request("_cc.leafai/workspace/schedule_recover", {});
     if (!isRecord(r) || typeof r.recoveredUnknown !== "number") {
-      throw new Error("malformed workspace/schedule_recover response");
+      throw new Error("malformed _cc.leafai/workspace/schedule_recover response");
     }
     return { recoveredUnknown: r.recoveredUnknown };
   }
@@ -826,8 +826,8 @@ export class AcpClient {
     status?: string;
     limit?: number;
   }): Promise<unknown[]> {
-    const r = await this.rpc.request("workspace/delegation_list", filter ?? {});
-    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/delegation_list response");
+    const r = await this.rpc.request("_cc.leafai/workspace/delegation_list", filter ?? {});
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed _cc.leafai/workspace/delegation_list response");
     return r.items;
   }
 
@@ -838,7 +838,7 @@ export class AcpClient {
     projectId?: string | null;
     summary?: string | null;
   }): Promise<unknown> {
-    return this.rpc.request("workspace/delegation_create", input);
+    return this.rpc.request("_cc.leafai/workspace/delegation_create", input);
   }
 
   async updateWorkspaceDelegationStatus(input: {
@@ -847,16 +847,16 @@ export class AcpClient {
     targetSessionId?: string | null;
     summary?: string | null;
   }): Promise<unknown> {
-    return this.rpc.request("workspace/delegation_update_status", input);
+    return this.rpc.request("_cc.leafai/workspace/delegation_update_status", input);
   }
 
   async retryWorkspaceDelegation(id: string, requestId: string): Promise<unknown> {
-    return this.rpc.request("workspace/delegation_retry", { id, requestId });
+    return this.rpc.request("_cc.leafai/workspace/delegation_retry", { id, requestId });
   }
 
   async getPlan(sessionId: string): Promise<PlanItem[]> {
-    const r = await this.rpc.request("session/plan", { sessionId });
-    if (!isRecord(r)) throw new Error("malformed session/plan response");
+    const r = await this.rpc.request("_cc.leafai/session/plan", { sessionId });
+    if (!isRecord(r)) throw new Error("malformed _cc.leafai/session/plan response");
     const rawItems = Array.isArray(r.items) ? r.items : [];
     const items: PlanItem[] = [];
     for (const item of rawItems) {

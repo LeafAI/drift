@@ -42,7 +42,7 @@ From `crates/drift-web/ui` run `bun run typecheck && bun test`; from the reposit
 
 ## Integration inventory API
 
-`workspace/inventory` is a read-only ACP extension. It requires `{ "sessionId": "..." }` and checks the same session-ownership boundary as `session/scheduler` before loading any metadata. Responses include `scope`, `skills`, `mcpServers`, and `peers`. Only names, source labels, transport types, enabled state, live tool names, saved peer address/port/auth *type*, and connection flags are returned; neither skill bodies nor MCP credentials, commands, environment variables, or peer tokens are returned.
+`_cc.leafai/workspace/inventory` is a read-only ACP extension. It requires `{ "sessionId": "..." }` and checks the same session-ownership boundary as `_cc.leafai/session/scheduler` before loading any metadata. Responses include `scope`, `skills`, `mcpServers`, and `peers`. Only names, source labels, transport types, enabled state, live tool names, saved peer address/port/auth *type*, and connection flags are returned; neither skill bodies nor MCP credentials, commands, environment variables, or peer tokens are returned.
 
 **Privacy:** For authenticated multi-user servers, the API returns the session's project-local skills and MCP configuration only, and reports only peers attached to that session, not the host-wide peer list or installed plugin/global configuration. In an unauthenticated single-host configuration it additionally reports host-global installed skills, MCP configurations and saved peers. The UI polls while the relevant inventory page is visible. These pages remain read-only; changes still occur through Drift's existing CLI/configuration methods.
 
@@ -54,9 +54,9 @@ The backend now canonicalizes and verifies the directory exists before any ACP s
 
 ## Browse or create project folders on the Drift server
 
-The **New session → Browse server folders…** control uses the read-only `workspace/project_dirs` ACP extension. It lists only ordinary (non-hidden, non-symlink) directories, up to 150 per level, and navigates within the root. The initial **Server workspace** root is only accessible to an unauthenticated host-mode client; signed-in clients must select an existing active, session-owned project root. Host-mode clients can also browse the recorded roots of old persisted sessions. This prevents arbitrary server filesystem discovery by other accounts. A user can always type an absolute path for an existing project instead, and `session/new` checks it before creation.
+The **New session → Browse server folders…** control uses the read-only `_cc.leafai/workspace/project_dirs` ACP extension. It lists only ordinary (non-hidden, non-symlink) directories, up to 150 per level, and navigates within the root. The initial **Server workspace** root is only accessible to an unauthenticated host-mode client; signed-in clients must select an existing active, session-owned project root. Host-mode clients can also browse the recorded roots of old persisted sessions. This prevents arbitrary server filesystem discovery by other accounts. A user can always type an absolute path for an existing project instead, and `session/new` checks it before creation.
 
-Within a browsed directory, **+ New folder** invokes `workspace/project_mkdir` using a single safe child directory name and requires a direct user action. The backend validates session ownership and confines creation to the same root. Only directory creation is supported; it cannot rename, delete, or modify other files. After creation the browser navigates into the new folder, where **Use this folder** selects it for the new session. The browser never exposes file contents or stored provider credentials.
+Within a browsed directory, **+ New folder** invokes `_cc.leafai/workspace/project_mkdir` using a single safe child directory name and requires a direct user action. The backend validates session ownership and confines creation to the same root. Only directory creation is supported; it cannot rename, delete, or modify other files. After creation the browser navigates into the new folder, where **Use this folder** selects it for the new session. The browser never exposes file contents or stored provider credentials.
 
 ## Persistent project registry
 
@@ -67,12 +67,12 @@ consistent and zero-session projects survive restarts.
 
 ACP extension methods (scoped to the authenticated connection owner):
 
-- `project/list` (`{ includeArchived?: boolean }`) — lists the caller's projects.
-- `project/get` (`{ id: string }`) — returns a single owned project (not-found for foreign IDs).
-- `project/create` (`{ directory: string, name?: string, description?: string }`) — canonicalizes the directory and enforces uniqueness within the owner scope.
-- `project/update` (`{ id: string, name?: string, description?: string, archived?: boolean }`) — updates mutable fields and archive state atomically.
+- `_cc.leafai/project/list` (`{ includeArchived?: boolean }`) — lists the caller's projects.
+- `_cc.leafai/project/get` (`{ id: string }`) — returns a single owned project (not-found for foreign IDs).
+- `_cc.leafai/project/create` (`{ directory: string, name?: string, description?: string }`) — canonicalizes the directory and enforces uniqueness within the owner scope.
+- `_cc.leafai/project/update` (`{ id: string, name?: string, description?: string, archived?: boolean }`) — updates mutable fields and archive state atomically.
 
-- Projects page supports registering existing or newly created server directories via `ProjectCreateDialog` (`project/create`) with a required name and optional description, without creating a session.
+- Projects page supports registering existing or newly created server directories via `ProjectCreateDialog` (`_cc.leafai/project/create`) with a required name and optional description, without creating a session.
 
 ### Access control
 
@@ -115,11 +115,11 @@ and by matching canonical directory until restored.
 
 ### Historical project discovery
 
-Use **Discover historical** on the **Projects** page (`project/discover`) to
+Use **Discover historical** on the **Projects** page (`_cc.leafai/project/discover`) to
 scan owner-scoped historical sessions for accessible working directories.
 Directories are canonicalized and deduplicated by owner and path, while missing
 or invalid paths are skipped with explicit reasons. Explicit import
-(`project/import`) is idempotent (repeated runs create no duplicates) and links
+(`_cc.leafai/project/import`) is idempotent (repeated runs create no duplicates) and links
 unassociated historical sessions within the caller's owner scope.
 
 ### Project configuration

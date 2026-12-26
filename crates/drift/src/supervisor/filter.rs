@@ -684,7 +684,7 @@ mod tests {
             prompt("hello, what is 2+2?"),
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}).to_string(),
             json!({"jsonrpc":"2.0","id":99,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}).to_string(),
-            req(json!(4), "provider/set", json!({"sessionId": "s", "provider": "x"})),
+            req(json!(4), "_cc.leafai/provider/set", json!({"sessionId": "s", "provider": "x"})),
         ] {
             assert_eq!(f.judge_up("u", line.clone()), UpVerdict::Forward(line));
         }

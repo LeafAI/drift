@@ -1,22 +1,22 @@
-//! ACP `provider/set` extension method.
+//! ACP `_cc.leafai/provider/set` extension method.
 //!
 //! Implements runtime provider switching without restarting the process:
-//! the client sends `provider/set` with a target session id and a full
+//! the client sends `_cc.leafai/provider/set` with a target session id and a full
 //! provider configuration (type, model, credential, optional auth type /
 //! base URL / custom headers); the server rebuilds the provider and
 //! installs it as that session's own override, so only that session's
 //! subsequent `session/prompt` turns use it.
 //!
-//! `provider/set` is exclusively session-scoped -- it carries `sessionId`
+//! `_cc.leafai/provider/set` is exclusively session-scoped -- it carries `sessionId`
 //! required, exactly like `session/prompt`/`session/cancel`/
 //! `session/set_mode`. This isn't an arbitrary API choice: a raw ACP
-//! extension-method dispatch (which is how `provider/set` itself is
+//! extension-method dispatch (which is how `_cc.leafai/provider/set` itself is
 //! received, since it's drift's own invention, not a spec method) carries
 //! no implicit "current session" the server could infer from -- one
 //! connection can have several sessions open at once, and the dispatch
 //! handler never sees a session context on its own. Every session-targeted
 //! ACP call solves this the same way: by naming the session explicitly in
-//! the request. A session with no `provider/set` override simply keeps
+//! the request. A session with no `_cc.leafai/provider/set` override simply keeps
 //! generating with the server's startup default provider.
 //!
 //! drift is a pure agent: it has no notion of gateways, approved hosts, or
@@ -42,10 +42,10 @@ use tracing::{info, warn};
 use crate::acp_server::{ServerState, SessionProviderOverride, mask_api_key_suffix};
 
 /// The ACP extension method this module handles.
-pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
+pub(crate) const PROVIDER_SET_METHOD: &str = "_cc.leafai/provider/set";
 
 /// Extension method listing configured providers (non-secret metadata) and the active default.
-pub(crate) const PROVIDER_LIST_METHOD: &str = "provider/list";
+pub(crate) const PROVIDER_LIST_METHOD: &str = "_cc.leafai/provider/list";
 
 /// ACP's standard method for changing the model of one session.
 pub(crate) const SET_MODEL_METHOD: &str = "session/set_model";
@@ -59,7 +59,7 @@ pub(crate) struct SetModelParams {
     pub model_id: String,
 }
 
-/// Parameters of an ACP `provider/set` request.
+/// Parameters of an ACP `_cc.leafai/provider/set` request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderSetParams {
@@ -103,7 +103,7 @@ pub(crate) struct ProviderSetParams {
     pub headers: Option<HashMap<String, String>>,
 }
 
-/// Errors produced while applying a `provider/set` request.
+/// Errors produced while applying a `_cc.leafai/provider/set` request.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProviderSetError {
     /// The base URL is malformed (unparseable, or non-HTTP(S) scheme).
@@ -115,7 +115,7 @@ pub(crate) enum ProviderSetError {
     InvalidHeader { name: String, reason: String },
 
     /// The provider type is not supported by drift.
-    #[error("provider type '{0}' is not supported by provider/set")]
+    #[error("provider type '{0}' is not supported by _cc.leafai/provider/set")]
     UnsupportedProviderType(String),
 
     /// Named provider does not exist in config.yaml.
@@ -131,7 +131,7 @@ pub(crate) enum ProviderSetError {
     Build(#[from] drift_provider::DriftProviderError),
 }
 
-/// Parses and validates the base URL of a `provider/set` request.
+/// Parses and validates the base URL of a `_cc.leafai/provider/set` request.
 ///
 /// drift is a pure passthrough: any absolute http(s) URL is accepted and
 /// used verbatim as the request target. Correctness of the URL (which
@@ -171,7 +171,7 @@ fn validated_headers(
     Ok(out)
 }
 
-/// Maps a `provider/set` provider type to the drift-native provider type
+/// Maps a `_cc.leafai/provider/set` provider type to the drift-native provider type
 /// used to construct the [`DriftProvider`]. Types without a native drift
 /// implementation are built on the OpenAI-compatible wire format.
 fn effective_provider_type(provider_type: &str) -> Result<&'static str, ProviderSetError> {
@@ -184,7 +184,7 @@ fn effective_provider_type(provider_type: &str) -> Result<&'static str, Provider
     }
 }
 
-/// Builds the provider configuration for a `provider/set` request:
+/// Builds the provider configuration for a `_cc.leafai/provider/set` request:
 /// validated base URL, credential, auth type, and the caller's custom
 /// headers (validated, then forwarded verbatim on every request).
 fn build_provider_config(
@@ -211,7 +211,7 @@ fn build_provider_config(
     Ok(config)
 }
 
-/// Applies a `provider/set` request: builds the new provider and installs
+/// Applies a `_cc.leafai/provider/set` request: builds the new provider and installs
 /// it as `params.session_id`'s own override in `state.provider_overrides`
 /// (see [`SessionProviderOverride`] and [`ServerState::provider_overrides`]'s
 /// doc), replacing that session's previous override entirely if one
@@ -276,13 +276,13 @@ async fn apply_provider_set(
         provider_type = %effective_type,
         model = %effective_model,
         custom_header_count = params.headers.as_ref().map_or(0, HashMap::len),
-        "provider/set: session provider switched"
+        "_cc.leafai/provider/set: session provider switched"
     );
     Ok((effective_type, effective_model))
 }
 
-/// Handles one raw JSON-RPC dispatch for the `provider/set` extension
-/// method. Returns `true` when the dispatch was a `provider/set` request
+/// Handles one raw JSON-RPC dispatch for the `_cc.leafai/provider/set` extension
+/// method. Returns `true` when the dispatch was a `_cc.leafai/provider/set` request
 /// (handled, response sent); `false` for anything else (caller falls back
 /// to its default behavior). Notifications and responses are never
 /// consumed here.
@@ -421,7 +421,7 @@ pub(crate) async fn handle_request(
 /// Handles `session/set_model`: the session keeps its current provider (type, credential,
 /// address, headers) and only the model changes.
 ///
-/// The session's own override is the base when it has one, because `provider/set` or an earlier
+/// The session's own override is the base when it has one, because `_cc.leafai/provider/set` or an earlier
 /// `session/set_model` may already have moved it off the startup provider; otherwise the startup
 /// configuration is. Nothing is installed unless the new provider builds, so a refused request
 /// leaves the session exactly as it was. Every other session is untouched.

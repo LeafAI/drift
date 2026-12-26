@@ -27,7 +27,7 @@ pub struct WebAuthConfig {
 
     /// Authenticated usernames permitted to view host-global resources (such as
     /// `~/.drift/mcp.yaml`, `~/.claude/skills/`, `~/.agents/skills/`, and host
-    /// peers) in `workspace/inventory`. Empty by default to preserve strict
+    /// peers) in `_cc.leafai/workspace/inventory`. Empty by default to preserve strict
     /// multi-user isolation.
     #[serde(default)]
     pub host_owners: Vec<String>,
