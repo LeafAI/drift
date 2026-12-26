@@ -1,10 +1,10 @@
 //! ACP extension methods for the persistent project registry:
-//! - `project/list`
-//! - `project/get`
-//! - `project/create`
-//! - `project/update`
-//! - `project/discover`
-//! - `project/import`
+//! - `_cc.leafai/project/list`
+//! - `_cc.leafai/project/get`
+//! - `_cc.leafai/project/create`
+//! - `_cc.leafai/project/update`
+//! - `_cc.leafai/project/discover`
+//! - `_cc.leafai/project/import`
 //!
 //! Every request derives its owner strictly from the authenticated connection
 //! context (`epoch.owner()` — `None` for local host stdio/unauthenticated
@@ -25,12 +25,12 @@ use tracing::{info, warn};
 
 use crate::acp_server::{ConnectionEpoch, ServerState};
 
-pub(crate) const PROJECT_LIST_METHOD: &str = "project/list";
-pub(crate) const PROJECT_GET_METHOD: &str = "project/get";
-pub(crate) const PROJECT_CREATE_METHOD: &str = "project/create";
-pub(crate) const PROJECT_UPDATE_METHOD: &str = "project/update";
-pub(crate) const PROJECT_DISCOVER_METHOD: &str = "project/discover";
-pub(crate) const PROJECT_IMPORT_METHOD: &str = "project/import";
+pub(crate) const PROJECT_LIST_METHOD: &str = "_cc.leafai/project/list";
+pub(crate) const PROJECT_GET_METHOD: &str = "_cc.leafai/project/get";
+pub(crate) const PROJECT_CREATE_METHOD: &str = "_cc.leafai/project/create";
+pub(crate) const PROJECT_UPDATE_METHOD: &str = "_cc.leafai/project/update";
+pub(crate) const PROJECT_DISCOVER_METHOD: &str = "_cc.leafai/project/discover";
+pub(crate) const PROJECT_IMPORT_METHOD: &str = "_cc.leafai/project/import";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,8 +211,9 @@ async fn handle_list(
     let params: ListProjectsParams = if request.params().is_null() {
         ListProjectsParams::default()
     } else {
-        serde_json::from_value(request.params().clone())
-            .map_err(|_| AcpError::invalid_params().data("invalid project/list request"))?
+        serde_json::from_value(request.params().clone()).map_err(|_| {
+            AcpError::invalid_params().data("invalid _cc.leafai/project/list request")
+        })?
     };
     let store = project_store(state)?;
     let owner = owner.map(str::to_string);
@@ -230,7 +231,7 @@ async fn handle_get(
     owner: Option<&str>,
 ) -> Result<serde_json::Value, AcpError> {
     let params: GetProjectParams = serde_json::from_value(request.params().clone())
-        .map_err(|_| AcpError::invalid_params().data("invalid project/get request"))?;
+        .map_err(|_| AcpError::invalid_params().data("invalid _cc.leafai/project/get request"))?;
     let store = project_store(state)?;
     let owner = owner.map(str::to_string);
     let project = tokio::task::spawn_blocking(move || store.get(owner.as_deref(), &params.id))
@@ -245,8 +246,10 @@ async fn handle_create(
     request: UntypedMessage,
     owner: Option<&str>,
 ) -> Result<serde_json::Value, AcpError> {
-    let params: CreateProjectParams = serde_json::from_value(request.params().clone())
-        .map_err(|_| AcpError::invalid_params().data("invalid project/create request"))?;
+    let params: CreateProjectParams =
+        serde_json::from_value(request.params().clone()).map_err(|_| {
+            AcpError::invalid_params().data("invalid _cc.leafai/project/create request")
+        })?;
     let store = project_store(state)?;
     let owner_label = owner.unwrap_or("host").to_string();
     let owner = owner.map(str::to_string);
@@ -275,8 +278,10 @@ async fn handle_update(
     request: UntypedMessage,
     owner: Option<&str>,
 ) -> Result<serde_json::Value, AcpError> {
-    let params: UpdateProjectParams = serde_json::from_value(request.params().clone())
-        .map_err(|_| AcpError::invalid_params().data("invalid project/update request"))?;
+    let params: UpdateProjectParams =
+        serde_json::from_value(request.params().clone()).map_err(|_| {
+            AcpError::invalid_params().data("invalid _cc.leafai/project/update request")
+        })?;
     let store = project_store(state)?;
     let owner_label = owner.unwrap_or("host").to_string();
     let owner = owner.map(str::to_string);
@@ -401,8 +406,10 @@ async fn handle_import(
     request: UntypedMessage,
     epoch: &ConnectionEpoch,
 ) -> Result<serde_json::Value, AcpError> {
-    let params: ImportProjectsParams = serde_json::from_value(request.params().clone())
-        .map_err(|_| AcpError::invalid_params().data("invalid project/import request"))?;
+    let params: ImportProjectsParams =
+        serde_json::from_value(request.params().clone()).map_err(|_| {
+            AcpError::invalid_params().data("invalid _cc.leafai/project/import request")
+        })?;
     let store = project_store(state)?;
     let owner_label = epoch.owner().unwrap_or("host").to_string();
     let owner = epoch.owner().map(str::to_string);

@@ -691,9 +691,9 @@ pub struct ServerState {
     /// Model identifier this server currently generates with, surfaced at
     /// startup, in the ACP `initialize` response `_meta`, and in
     /// `/metadata`'s `_meta.model`. A shared, lockable handle (not a plain
-    /// `String`) because ACP `provider/set` (`provider_set.rs`) replaces
+    /// `String`) because ACP `_cc.leafai/provider/set` (`provider_set.rs`) replaces
     /// the active provider -- and therefore its model -- at runtime; without
-    /// this, `state.model` would silently go stale after any `provider/set`
+    /// this, `state.model` would silently go stale after any `_cc.leafai/provider/set`
     /// call, always reporting the model the server started with rather than
     /// the one actually in use.
     pub model: Arc<tokio::sync::RwLock<String>>,
@@ -702,7 +702,7 @@ pub struct ServerState {
     /// keys for the same provider) without ever exposing the key itself.
     /// `None` when the active provider has no key at all (e.g. a local
     /// Ollama endpoint) or the key is too short to usefully mask. Updated
-    /// alongside `model` by ACP `provider/set` for the same staleness
+    /// alongside `model` by ACP `_cc.leafai/provider/set` for the same staleness
     /// reason. Surfaced in `/metadata`'s `_meta.apiKeySuffix`.
     pub api_key_suffix: Arc<tokio::sync::RwLock<Option<String>>>,
     /// 4-scope memory system (global/user/project/session).
@@ -768,8 +768,8 @@ pub struct ServerState {
     /// (unioning prompts when they differ) instead of stacking a parallel
     /// infinite chain. See [`ActiveRecurringWakeup`].
     pub(crate) active_wakeups: ActiveWakeupRegistry,
-    /// Per-session provider overrides installed by ACP `provider/set`
-    /// (`provider_set.rs`), keyed by session id. `provider/set` is
+    /// Per-session provider overrides installed by ACP `_cc.leafai/provider/set`
+    /// (`provider_set.rs`), keyed by session id. `_cc.leafai/provider/set` is
     /// exclusively session-scoped -- like `session/prompt`/`session/cancel`/
     /// `session/set_mode`, its request carries the target `sessionId`
     /// explicitly, since the server has no other way to know which session
@@ -810,7 +810,7 @@ impl ServerState {
     }
 }
 
-/// One session's `provider/set`-installed override: the swapped-in
+/// One session's `_cc.leafai/provider/set`-installed override: the swapped-in
 /// provider plus the model/key-suffix metadata `/metadata` and
 /// `session/load`'s `_meta` report for that session while the override is
 /// active.
@@ -823,7 +823,7 @@ pub(crate) struct SessionProviderOverride {
     /// (from the overriding provider's own config -- explicit
     /// `requires_reasoning_content:` if set, else the provider-type
     /// default), not the server's startup default. Without this, a
-    /// session whose provider was switched (`provider/set`, or the
+    /// session whose provider was switched (`_cc.leafai/provider/set`, or the
     /// `delegate` tool's own `provider` argument) to a different provider
     /// type than the server started with kept using the STARTUP
     /// provider's requirement when shaping replayed assistant/tool-call
@@ -843,7 +843,7 @@ pub(crate) struct SessionProviderOverride {
     pub config: Arc<DriftProviderConfig>,
 }
 
-/// Map of session id -> that session's `provider/set` override, if any.
+/// Map of session id -> that session's `_cc.leafai/provider/set` override, if any.
 pub(crate) type ProviderOverrides = Arc<Mutex<HashMap<String, SessionProviderOverride>>>;
 
 /// Extracts text content from a list of ContentBlocks.
@@ -2139,7 +2139,7 @@ impl AcpServer {
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
         let state = ServerState {
-            // Hot-swappable wrapper: ACP `provider/set` replaces the inner
+            // Hot-swappable wrapper: ACP `_cc.leafai/provider/set` replaces the inner
             // provider at runtime via `TextGenerator::swap` (see
             // `provider_set.rs`); in-flight turns keep their own handle.
             provider: Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(Arc::new(
@@ -2660,7 +2660,7 @@ impl AcpServer {
         }
     }
 
-    /// Handles an extension request (`_cc.leafai/...`, `provider/...`): each group of methods
+    /// Handles an extension request (`_cc.leafai/...`): each group of methods
     /// has a module, and `provider_set` takes what the others do not claim.
     async fn handle_extension(
         state: ServerState,
@@ -2700,14 +2700,7 @@ impl AcpServer {
                 crate::web_workspace::handle_dispatch(&state, other, &epoch).await;
                 return;
             }
-            if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
-                || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
-                || m == crate::workspace_files::SESSION_PLAN_METHOD
-                || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
-                || m == crate::workspace_files::WORKSPACE_INVENTORY_METHOD
-                || m == crate::workspace_files::WORKSPACE_PROJECT_DIRS_METHOD
-                || m == crate::workspace_files::WORKSPACE_PROJECT_MKDIR_METHOD
-            {
+            if crate::workspace_files::is_workspace_method(m) {
                 crate::workspace_files::handle_dispatch(&state, other, epoch.owner()).await;
                 return;
             }
@@ -2986,7 +2979,7 @@ impl AcpServer {
             ),
         );
         meta.insert("tokenUsage".to_string(), serde_json::json!(session.token_usage));
-        // This session's own `provider/set` override, if any, else the
+        // This session's own `_cc.leafai/provider/set` override, if any, else the
         // server's startup default -- the same resolution
         // `AcpServer::effective_provider` uses to pick which provider a
         // turn actually generates with, so this can never disagree with
@@ -7347,7 +7340,7 @@ impl AcpServer {
                 // falls back to the server default exactly like any other
                 // session with no override -- this deliberately does NOT
                 // snapshot the *parent* session's own current override,
-                // since that's a separate, session-scoped `provider/set`
+                // since that's a separate, session-scoped `_cc.leafai/provider/set`
                 // concern the delegate tool has no need to duplicate.
                 if let Some(name) = &provider_name {
                     let config = match state
@@ -9120,11 +9113,11 @@ impl AcpServer {
     }
 
     /// Resolves the provider `session_id` should actually generate with:
-    /// its own `provider/set` override (see [`ProviderOverrides`]) if one
+    /// its own `_cc.leafai/provider/set` override (see [`ProviderOverrides`]) if one
     /// was installed, otherwise the server's startup default
     /// (`state.provider`). Every text-generation call site must resolve
     /// through this rather than reading `state.provider` directly, so a
-    /// `provider/set` for one session never affects any other session's
+    /// `_cc.leafai/provider/set` for one session never affects any other session's
     /// generations.
     pub(crate) async fn effective_provider(
         state: &ServerState,
@@ -9137,7 +9130,7 @@ impl AcpServer {
     }
 
     /// The per-turn model-call ceiling of `session_id`'s currently effective provider, resolved
-    /// like [`Self::effective_provider`]: a `provider/set` or `delegate` override wins.
+    /// like [`Self::effective_provider`]: a `_cc.leafai/provider/set` or `delegate` override wins.
     pub(crate) async fn effective_max_generations_per_turn(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -9153,7 +9146,7 @@ impl AcpServer {
     /// [`SessionProviderOverride::requires_reasoning_content`]'s doc for why
     /// this can't just be [`ServerState::requires_reasoning_content_field`]
     /// unconditionally): a session's own override, if one was installed via
-    /// `provider/set` or the `delegate` tool's `provider` argument, wins;
+    /// `_cc.leafai/provider/set` or the `delegate` tool's `provider` argument, wins;
     /// otherwise falls back to the server's startup default, exactly
     /// mirroring [`Self::effective_provider`]'s own resolution order.
     pub(crate) async fn effective_requires_reasoning_content(
@@ -10613,7 +10606,7 @@ impl AcpServer {
 
     /// Issues a single provider call (streaming or not) over `messages`,
     /// resolved to `session_id`'s [`Self::effective_provider`] -- its own
-    /// `provider/set` override if one is installed, else the server's
+    /// `_cc.leafai/provider/set` override if one is installed, else the server's
     /// startup default.
     async fn call_provider(
         state: &ServerState,
@@ -15020,12 +15013,12 @@ steps:
     }
 
     // ========================================================================
-    // provider/set Tests
+    // _cc.leafai/provider/set Tests
     // ========================================================================
 
     fn provider_set_request(params: serde_json::Value) -> agent_client_protocol::UntypedMessage {
         agent_client_protocol::UntypedMessage::new(crate::provider_set::PROVIDER_SET_METHOD, params)
-            .expect("serialize provider/set params")
+            .expect("serialize _cc.leafai/provider/set params")
     }
 
     #[tokio::test]
@@ -15039,14 +15032,14 @@ steps:
         }));
         let result = crate::provider_set::handle_request(&state, request)
             .await
-            .expect("provider/set must succeed");
+            .expect("_cc.leafai/provider/set must succeed");
         assert_eq!(result["ok"], serde_json::json!(true));
         assert_eq!(result["sessionId"], serde_json::json!("s1"));
         assert_eq!(result["providerType"], serde_json::json!("deepseek"));
         assert_eq!(result["model"], serde_json::json!("deepseek-chat"));
     }
 
-    /// Regression test: `provider/set` must install an override reachable
+    /// Regression test: `_cc.leafai/provider/set` must install an override reachable
     /// via `AcpServer::effective_provider`/`build_session_metadata_meta`
     /// for *exactly* the requested session, and must leave a second,
     /// unrelated session completely untouched (no override at all, still
@@ -15068,7 +15061,7 @@ steps:
         }));
         crate::provider_set::handle_request(&state, request)
             .await
-            .expect("provider/set must succeed");
+            .expect("_cc.leafai/provider/set must succeed");
 
         let meta_a = AcpServer::build_session_metadata_meta(&state, &session_a.id.0).await;
         assert_eq!(meta_a["model"], serde_json::json!("deepseek-v4-flash"));
@@ -15085,7 +15078,7 @@ steps:
     }
 
     /// End-to-end regression test (beyond just the metadata bookkeeping
-    /// above): a session with a `provider/set` override installed must
+    /// above): a session with a `_cc.leafai/provider/set` override installed must
     /// actually *generate* through that override's provider, and a session
     /// with none must keep generating through the server's startup
     /// default -- proven by giving each provider a distinguishable canned

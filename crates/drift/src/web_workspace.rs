@@ -1,12 +1,12 @@
 //! ACP extension methods for typed, owner-scoped Drift Web persistence backed
 //! by pure-Rust SQLite (`turso`) at `<data_root>/web.sqlite3`:
-//! - `workspace/capabilities`
-//! - `workspace/settings_get`
-//! - `workspace/settings_save`
-//! - `workspace/session_meta_list`
-//! - `workspace/session_meta_update`
-//! - `workspace/session_meta_bulk_archive`
-//! - `workspace/activity_list`
+//! - `_cc.leafai/workspace/capabilities`
+//! - `_cc.leafai/workspace/settings_get`
+//! - `_cc.leafai/workspace/settings_save`
+//! - `_cc.leafai/workspace/session_meta_list`
+//! - `_cc.leafai/workspace/session_meta_update`
+//! - `_cc.leafai/workspace/session_meta_bulk_archive`
+//! - `_cc.leafai/workspace/activity_list`
 //!
 //! Every request derives its owner strictly from the authenticated connection
 //! context (`epoch.owner()` — `None` for local host stdio/unauthenticated
@@ -28,25 +28,29 @@ use tracing::{info, warn};
 
 use crate::acp_server::{ConnectionEpoch, ServerState};
 
-pub(crate) const WORKSPACE_CAPABILITIES_METHOD: &str = "workspace/capabilities";
-pub(crate) const WORKSPACE_SETTINGS_GET_METHOD: &str = "workspace/settings_get";
-pub(crate) const WORKSPACE_SETTINGS_SAVE_METHOD: &str = "workspace/settings_save";
-pub(crate) const WORKSPACE_SESSION_META_LIST_METHOD: &str = "workspace/session_meta_list";
-pub(crate) const WORKSPACE_SESSION_META_UPDATE_METHOD: &str = "workspace/session_meta_update";
+pub(crate) const WORKSPACE_CAPABILITIES_METHOD: &str = "_cc.leafai/workspace/capabilities";
+pub(crate) const WORKSPACE_SETTINGS_GET_METHOD: &str = "_cc.leafai/workspace/settings_get";
+pub(crate) const WORKSPACE_SETTINGS_SAVE_METHOD: &str = "_cc.leafai/workspace/settings_save";
+pub(crate) const WORKSPACE_SESSION_META_LIST_METHOD: &str =
+    "_cc.leafai/workspace/session_meta_list";
+pub(crate) const WORKSPACE_SESSION_META_UPDATE_METHOD: &str =
+    "_cc.leafai/workspace/session_meta_update";
 pub(crate) const WORKSPACE_SESSION_META_BULK_ARCHIVE_METHOD: &str =
-    "workspace/session_meta_bulk_archive";
-pub(crate) const WORKSPACE_ACTIVITY_LIST_METHOD: &str = "workspace/activity_list";
-pub(crate) const WORKSPACE_SCHEDULE_LIST_METHOD: &str = "workspace/schedule_list";
-pub(crate) const WORKSPACE_SCHEDULE_CREATE_METHOD: &str = "workspace/schedule_create";
-pub(crate) const WORKSPACE_SCHEDULE_UPDATE_METHOD: &str = "workspace/schedule_update";
-pub(crate) const WORKSPACE_SCHEDULE_TRIGGER_METHOD: &str = "workspace/schedule_trigger";
-pub(crate) const WORKSPACE_SCHEDULE_RUNS_LIST_METHOD: &str = "workspace/schedule_runs_list";
-pub(crate) const WORKSPACE_SCHEDULE_RECOVER_METHOD: &str = "workspace/schedule_recover";
-pub(crate) const WORKSPACE_DELEGATION_LIST_METHOD: &str = "workspace/delegation_list";
-pub(crate) const WORKSPACE_DELEGATION_CREATE_METHOD: &str = "workspace/delegation_create";
+    "_cc.leafai/workspace/session_meta_bulk_archive";
+pub(crate) const WORKSPACE_ACTIVITY_LIST_METHOD: &str = "_cc.leafai/workspace/activity_list";
+pub(crate) const WORKSPACE_SCHEDULE_LIST_METHOD: &str = "_cc.leafai/workspace/schedule_list";
+pub(crate) const WORKSPACE_SCHEDULE_CREATE_METHOD: &str = "_cc.leafai/workspace/schedule_create";
+pub(crate) const WORKSPACE_SCHEDULE_UPDATE_METHOD: &str = "_cc.leafai/workspace/schedule_update";
+pub(crate) const WORKSPACE_SCHEDULE_TRIGGER_METHOD: &str = "_cc.leafai/workspace/schedule_trigger";
+pub(crate) const WORKSPACE_SCHEDULE_RUNS_LIST_METHOD: &str =
+    "_cc.leafai/workspace/schedule_runs_list";
+pub(crate) const WORKSPACE_SCHEDULE_RECOVER_METHOD: &str = "_cc.leafai/workspace/schedule_recover";
+pub(crate) const WORKSPACE_DELEGATION_LIST_METHOD: &str = "_cc.leafai/workspace/delegation_list";
+pub(crate) const WORKSPACE_DELEGATION_CREATE_METHOD: &str =
+    "_cc.leafai/workspace/delegation_create";
 pub(crate) const WORKSPACE_DELEGATION_UPDATE_STATUS_METHOD: &str =
-    "workspace/delegation_update_status";
-pub(crate) const WORKSPACE_DELEGATION_RETRY_METHOD: &str = "workspace/delegation_retry";
+    "_cc.leafai/workspace/delegation_update_status";
+pub(crate) const WORKSPACE_DELEGATION_RETRY_METHOD: &str = "_cc.leafai/workspace/delegation_retry";
 
 const DEFAULT_SESSION_META_LIMIT: usize = 100;
 const DEFAULT_ACTIVITY_LIMIT: usize = 100;
@@ -433,7 +437,11 @@ async fn handle_settings_save(
             None,
         )
         .await;
-    info!(owner = owner.key(), revision = updated.revision, "workspace/settings_save succeeded");
+    info!(
+        owner = owner.key(),
+        revision = updated.revision,
+        "_cc.leafai/workspace/settings_save succeeded"
+    );
     serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
@@ -505,7 +513,7 @@ async fn handle_session_meta_update(
         owner = owner.key(),
         session_id = updated.session_id,
         revision = updated.revision,
-        "workspace/session_meta_update succeeded"
+        "_cc.leafai/workspace/session_meta_update succeeded"
     );
     serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
@@ -547,7 +555,7 @@ async fn handle_session_meta_bulk_archive(
         archived = params.archived,
         ok_count,
         total = outcomes.len(),
-        "workspace/session_meta_bulk_archive succeeded"
+        "_cc.leafai/workspace/session_meta_bulk_archive succeeded"
     );
     Ok(serde_json::json!({
         "outcomes": outcomes,
@@ -634,7 +642,11 @@ async fn handle_schedule_create(
             None,
         )
         .await;
-    info!(owner = owner.key(), schedule_id = created.id, "workspace/schedule_create succeeded");
+    info!(
+        owner = owner.key(),
+        schedule_id = created.id,
+        "_cc.leafai/workspace/schedule_create succeeded"
+    );
     serde_json::to_value(created).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
@@ -682,7 +694,7 @@ async fn handle_schedule_update(
         schedule_id = updated.id,
         status = updated.status,
         revision = updated.revision,
-        "workspace/schedule_update succeeded"
+        "_cc.leafai/workspace/schedule_update succeeded"
     );
     serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }

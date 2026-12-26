@@ -1035,9 +1035,11 @@ async fn scheduler_rpc_lists_timers_for_a_session_and_rejects_unknown_sessions()
     )
     .await;
     let sid = created["result"]["sessionId"].as_str().expect("session/new must succeed");
-    let timers = poll_rpc(&mut ws, 52, "session/scheduler", json!({"sessionId": sid})).await;
+    let timers =
+        poll_rpc(&mut ws, 52, "_cc.leafai/session/scheduler", json!({"sessionId": sid})).await;
     assert_eq!(timers["result"]["timers"], json!([]));
-    let unknown = poll_rpc(&mut ws, 53, "session/scheduler", json!({"sessionId": "absent"})).await;
+    let unknown =
+        poll_rpc(&mut ws, 53, "_cc.leafai/session/scheduler", json!({"sessionId": "absent"})).await;
     assert_eq!(unknown["error"]["code"], -32602);
 }
 
@@ -1074,10 +1076,12 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     .await;
     let sid = created["result"]["sessionId"].as_str().unwrap();
     assert_eq!(
-        poll_rpc(&mut alice, 63, "session/scheduler", json!({"sessionId": sid})).await["result"]["timers"],
+        poll_rpc(&mut alice, 63, "_cc.leafai/session/scheduler", json!({"sessionId": sid})).await["result"]
+            ["timers"],
         json!([])
     );
-    let denied = poll_rpc(&mut bob, 64, "session/scheduler", json!({"sessionId": sid})).await;
+    let denied =
+        poll_rpc(&mut bob, 64, "_cc.leafai/session/scheduler", json!({"sessionId": sid})).await;
     assert_eq!(denied["error"]["code"], -32602, "{denied}");
     // Inventory uses the same session-ownership boundary and never exposes
     // shared host-level peer/configuration data to authenticated accounts.
@@ -1089,7 +1093,7 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let browsed = poll_rpc(
         &mut alice,
         80,
-        "workspace/project_dirs",
+        "_cc.leafai/workspace/project_dirs",
         json!({
             "sessionId": sid, "path": ""
         }),
@@ -1114,20 +1118,29 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
             .iter()
             .any(|e| e["name"] == "visible-file.txt")
     );
-    let denied_root = poll_rpc(&mut alice, 81, "workspace/project_dirs", json!({"path":""})).await;
+    let denied_root =
+        poll_rpc(&mut alice, 81, "_cc.leafai/workspace/project_dirs", json!({"path":""})).await;
     assert_eq!(denied_root["error"]["code"], -32602, "{denied_root}");
-    let denied_bob =
-        poll_rpc(&mut bob, 82, "workspace/project_dirs", json!({"sessionId": sid, "path":""}))
-            .await;
+    let denied_bob = poll_rpc(
+        &mut bob,
+        82,
+        "_cc.leafai/workspace/project_dirs",
+        json!({"sessionId": sid, "path":""}),
+    )
+    .await;
     assert_eq!(denied_bob["error"]["code"], -32602, "{denied_bob}");
-    let denied_escape =
-        poll_rpc(&mut alice, 83, "workspace/project_dirs", json!({"sessionId":sid, "path":"../"}))
-            .await;
+    let denied_escape = poll_rpc(
+        &mut alice,
+        83,
+        "_cc.leafai/workspace/project_dirs",
+        json!({"sessionId":sid, "path":"../"}),
+    )
+    .await;
     assert_eq!(denied_escape["error"]["code"], -32602, "{denied_escape}");
     let denied_hidden = poll_rpc(
         &mut alice,
         84,
-        "workspace/project_dirs",
+        "_cc.leafai/workspace/project_dirs",
         json!({"sessionId":sid, "path":".drift"}),
     )
     .await;
@@ -1135,18 +1148,23 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let denied_creation = poll_rpc(
         &mut bob,
         85,
-        "workspace/project_mkdir",
+        "_cc.leafai/workspace/project_mkdir",
         json!({"sessionId":sid,"path":"","name":"bad"}),
     )
     .await;
     assert_eq!(denied_creation["error"]["code"], -32602, "{denied_creation}");
-    let denied_host_create =
-        poll_rpc(&mut alice, 86, "workspace/project_mkdir", json!({"path":"","name":"bad"})).await;
+    let denied_host_create = poll_rpc(
+        &mut alice,
+        86,
+        "_cc.leafai/workspace/project_mkdir",
+        json!({"path":"","name":"bad"}),
+    )
+    .await;
     assert_eq!(denied_host_create["error"]["code"], -32602, "{denied_host_create}");
     let invalid_creation = poll_rpc(
         &mut alice,
         87,
-        "workspace/project_mkdir",
+        "_cc.leafai/workspace/project_mkdir",
         json!({"sessionId":sid,"path":"","name":"../escape"}),
     )
     .await;
@@ -1154,13 +1172,14 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let created_folder = poll_rpc(
         &mut alice,
         88,
-        "workspace/project_mkdir",
+        "_cc.leafai/workspace/project_mkdir",
         json!({"sessionId":sid,"path":"safe-project","name":"nested"}),
     )
     .await;
     assert_eq!(created_folder["result"]["path"], "safe-project/nested", "{created_folder}");
     assert!(project_dir.join("nested").is_dir());
-    let allowed = poll_rpc(&mut alice, 65, "workspace/inventory", json!({"sessionId": sid})).await;
+    let allowed =
+        poll_rpc(&mut alice, 65, "_cc.leafai/workspace/inventory", json!({"sessionId": sid})).await;
     assert_eq!(allowed["result"]["scope"], "project", "{allowed}");
     assert!(allowed["result"]["skills"].is_array());
     assert_eq!(allowed["result"]["mcpServers"][0]["name"], "visible-mcp");
@@ -1169,9 +1188,10 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let body = allowed.to_string();
     assert!(!body.contains("INVENTORY_SECRET_DO_NOT_LEAK"), "{body}");
     assert!(!body.contains("Skill body that must not be returned"));
-    let denied = poll_rpc(&mut bob, 66, "workspace/inventory", json!({"sessionId": sid})).await;
+    let denied =
+        poll_rpc(&mut bob, 66, "_cc.leafai/workspace/inventory", json!({"sessionId": sid})).await;
     assert_eq!(denied["error"]["code"], -32602, "{denied}");
-    let missing = poll_rpc(&mut alice, 67, "workspace/inventory", json!({})).await;
+    let missing = poll_rpc(&mut alice, 67, "_cc.leafai/workspace/inventory", json!({})).await;
     assert_eq!(missing["error"]["code"], -32602, "{missing}");
 }
 
@@ -1332,7 +1352,7 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     let created = poll_rpc(
         &mut alice_ws,
         2,
-        "project/create",
+        "_cc.leafai/project/create",
         json!({"directory": canonical, "name": "Alice Alpha", "description": "Zero sessions"}),
     )
     .await;
@@ -1347,24 +1367,28 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     let dup = poll_rpc(
         &mut alice_ws,
         3,
-        "project/create",
+        "_cc.leafai/project/create",
         json!({"directory": canonical, "name": "Duplicate"}),
     )
     .await;
     assert!(dup.get("error").is_some(), "expected duplicate error: {dup}");
 
     // Bob cannot enumerate, read, or mutate Alice's project.
-    let bob_list = poll_rpc(&mut bob_ws, 2, "project/list", json!({})).await;
+    let bob_list = poll_rpc(&mut bob_ws, 2, "_cc.leafai/project/list", json!({})).await;
     assert_eq!(bob_list["result"]["projects"].as_array().unwrap().len(), 0);
-    let bob_get = poll_rpc(&mut bob_ws, 3, "project/get", json!({"id": alice_id})).await;
+    let bob_get = poll_rpc(&mut bob_ws, 3, "_cc.leafai/project/get", json!({"id": alice_id})).await;
     assert!(bob_get.get("error").is_some(), "bob must not read alice project: {bob_get}");
-    let bob_upd =
-        poll_rpc(&mut bob_ws, 4, "project/update", json!({"id": alice_id, "name": "Hijacked"}))
-            .await;
+    let bob_upd = poll_rpc(
+        &mut bob_ws,
+        4,
+        "_cc.leafai/project/update",
+        json!({"id": alice_id, "name": "Hijacked"}),
+    )
+    .await;
     assert!(bob_upd.get("error").is_some(), "bob must not update alice project: {bob_upd}");
 
     // Alice's project is persisted on disk independently of sessions.
-    let alice_list = poll_rpc(&mut alice_ws, 4, "project/list", json!({})).await;
+    let alice_list = poll_rpc(&mut alice_ws, 4, "_cc.leafai/project/list", json!({})).await;
     let rows = alice_list["result"]["projects"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "Alice Alpha");
@@ -1377,7 +1401,7 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     let spoofed = poll_rpc(
         &mut alice_ws,
         5,
-        "project/create",
+        "_cc.leafai/project/create",
         json!({"directory": spoof_canon, "name": "Spoof Attempt", "owner": "bob"}),
     )
     .await;
@@ -1385,22 +1409,31 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
 
     // Traversal and relative paths are rejected.
     for bad in ["relative/dir", "/tmp/../etc"] {
-        let res =
-            poll_rpc(&mut alice_ws, 6, "project/create", json!({"directory": bad, "name": "Bad"}))
-                .await;
+        let res = poll_rpc(
+            &mut alice_ws,
+            6,
+            "_cc.leafai/project/create",
+            json!({"directory": bad, "name": "Bad"}),
+        )
+        .await;
         assert!(res.get("error").is_some(), "expected error for {bad}: {res}");
     }
 
     // Cross-owner archive attempt is denied.
-    let bob_archive =
-        poll_rpc(&mut bob_ws, 5, "project/update", json!({"id": alice_id, "archived": true})).await;
+    let bob_archive = poll_rpc(
+        &mut bob_ws,
+        5,
+        "_cc.leafai/project/update",
+        json!({"id": alice_id, "archived": true}),
+    )
+    .await;
     assert!(bob_archive.get("error").is_some(), "bob must not archive alice project");
 
     // Stale revision update fails safely with conflict code.
     let updated = poll_rpc(
         &mut alice_ws,
         7,
-        "project/update",
+        "_cc.leafai/project/update",
         json!({"id": alice_id, "name": "Alice v2", "expectedRevision": 1}),
     )
     .await;
@@ -1408,7 +1441,7 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     let stale = poll_rpc(
         &mut alice_ws,
         8,
-        "project/update",
+        "_cc.leafai/project/update",
         json!({"id": alice_id, "name": "Stale", "expectedRevision": 1}),
     )
     .await;

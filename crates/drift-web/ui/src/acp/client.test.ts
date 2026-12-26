@@ -210,7 +210,7 @@ describe("workspace integration inventory parsing", () => {
     expect(JSON.stringify(data)).not.toMatch(/SECRET|auth_header|token|env|body/);
   });
   test("rejects malformed inventories and skips invalid array entries", () => {
-    expect(() => parseWorkspaceInventory({ scope: "host" })).toThrow("malformed workspace/inventory");
+    expect(() => parseWorkspaceInventory({ scope: "host" })).toThrow("malformed _cc.leafai/workspace/inventory");
     expect(parseWorkspaceInventory({ scope: "project", skills: [42, { name: "x", source: "local" }],
       mcpServers: [{ name: "broken" }], peers: [{ address: "without key" }] })).toEqual({
       scope: "project", warnings: [], skills: [{ name: "x", source: "local" }], mcpServers: [], peers: [],
@@ -229,7 +229,7 @@ describe("scoped project directory response", () => {
     expect(JSON.stringify(parsed)).not.toContain("SECRET");
   });
   test("malformed directory responses are rejected", () => {
-    expect(() => parseProjectDirResult({root:"/tmp",entries:[]})).toThrow("malformed workspace/project_dirs");
+    expect(() => parseProjectDirResult({root:"/tmp",entries:[]})).toThrow("malformed _cc.leafai/workspace/project_dirs");
     expect(() => parseProjectDirResult({root:"/tmp",path:"",entries:"x"})).toThrow();
   });
 });

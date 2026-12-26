@@ -44,19 +44,19 @@ Owner identity is always derived strictly from `epoch.owner()` on the server —
 
 All methods are rejected for peer clients and dispatched via `crate::web_workspace::handle_dispatch`:
 
-- `workspace/capabilities` — returns `{ engine: "turso-pure-rust-sqlite3", schemaVersion, ownerScoped, isHost, methods }`.
-- `workspace/settings_get` — returns `OwnerSettings` (defaults if unset).
-- `workspace/settings_save` — patches `OwnerSettings` with optional `expectedRevision` optimistic concurrency check; preserves unknown keys in `extra`; records `settings.updated` activity event.
-- `workspace/session_meta_list` — lists `SessionMetaRecord` items filtered by optional `archived`, `limit` (clamped 1..500), and `offset`.
-- `workspace/session_meta_update` — upserts `SessionMetaRecord` with optional `expectedRevision`; records `session_meta.updated` activity event.
-- `workspace/session_meta_bulk_archive` — archives or unarchives a list of `sessionIds` in a single transaction, returning per-item `{ id, ok, revision, error }` outcomes.
-- `workspace/activity_list` — returns recent `ActivityEvent` records and optional aggregated `UsageSummary` (`includeUsageSummary: true`).
+- `_cc.leafai/workspace/capabilities` — returns `{ engine: "turso-pure-rust-sqlite3", schemaVersion, ownerScoped, isHost, methods }`.
+- `_cc.leafai/workspace/settings_get` — returns `OwnerSettings` (defaults if unset).
+- `_cc.leafai/workspace/settings_save` — patches `OwnerSettings` with optional `expectedRevision` optimistic concurrency check; preserves unknown keys in `extra`; records `settings.updated` activity event.
+- `_cc.leafai/workspace/session_meta_list` — lists `SessionMetaRecord` items filtered by optional `archived`, `limit` (clamped 1..500), and `offset`.
+- `_cc.leafai/workspace/session_meta_update` — upserts `SessionMetaRecord` with optional `expectedRevision`; records `session_meta.updated` activity event.
+- `_cc.leafai/workspace/session_meta_bulk_archive` — archives or unarchives a list of `sessionIds` in a single transaction, returning per-item `{ id, ok, revision, error }` outcomes.
+- `_cc.leafai/workspace/activity_list` — returns recent `ActivityEvent` records and optional aggregated `UsageSummary` (`includeUsageSummary: true`).
 
-Example request (`workspace/settings_save`):
+Example request (`_cc.leafai/workspace/settings_save`):
 
 ```json
 {
-  "method": "workspace/settings_save",
+  "method": "_cc.leafai/workspace/settings_save",
   "params": {
     "expectedRevision": 1,
     "defaultThinkingEffort": "high",
@@ -71,16 +71,16 @@ Revision conflicts return ACP invalid params with `{ "code": "conflict", "expect
 
 ### Runtime Integration Methods (Batch 04)
 
-- `workspace/schedule_list` — lists owner-scoped schedules sorted by `next_run_at`.
-- `workspace/schedule_create` — creates a persistent schedule (`once`, `interval`, or `calendar`).
-- `workspace/schedule_update` — edits schedule fields or transitions status (`running`, `paused`, `cancelled`) with optimistic `expectedRevision` checking; cancelled schedules cannot be resumed.
-- `workspace/schedule_trigger` — commits an idempotent run intent keyed by `(owner, scheduleId, occurrenceKey)` and returns `{ run, inserted }`.
-- `workspace/schedule_runs_list` — returns bounded run history for a schedule or owner.
-- `workspace/schedule_recover` — transitions stale `pending`/`running` runs from a prior crash to `unknown` rather than blindly replaying uncertain dispatches.
-- `workspace/delegation_list` — lists owner-scoped delegation intents filtered by optional `parentSessionId` and `status`.
-- `workspace/delegation_create` — commits an idempotent delegation intent keyed by `(owner, requestId)`.
-- `workspace/delegation_update_status` — transitions delegation status; direct cancellation is restricted to `queued` work and terminal states cannot be overwritten.
-- `workspace/delegation_retry` — creates a linked retry attempt (`attempt + 1`) for a failed, cancelled, or unknown delegation, deduplicated by `requestId`.
+- `_cc.leafai/workspace/schedule_list` — lists owner-scoped schedules sorted by `next_run_at`.
+- `_cc.leafai/workspace/schedule_create` — creates a persistent schedule (`once`, `interval`, or `calendar`).
+- `_cc.leafai/workspace/schedule_update` — edits schedule fields or transitions status (`running`, `paused`, `cancelled`) with optimistic `expectedRevision` checking; cancelled schedules cannot be resumed.
+- `_cc.leafai/workspace/schedule_trigger` — commits an idempotent run intent keyed by `(owner, scheduleId, occurrenceKey)` and returns `{ run, inserted }`.
+- `_cc.leafai/workspace/schedule_runs_list` — returns bounded run history for a schedule or owner.
+- `_cc.leafai/workspace/schedule_recover` — transitions stale `pending`/`running` runs from a prior crash to `unknown` rather than blindly replaying uncertain dispatches.
+- `_cc.leafai/workspace/delegation_list` — lists owner-scoped delegation intents filtered by optional `parentSessionId` and `status`.
+- `_cc.leafai/workspace/delegation_create` — commits an idempotent delegation intent keyed by `(owner, requestId)`.
+- `_cc.leafai/workspace/delegation_update_status` — transitions delegation status; direct cancellation is restricted to `queued` work and terminal states cannot be overwritten.
+- `_cc.leafai/workspace/delegation_retry` — creates a linked retry attempt (`attempt + 1`) for a failed, cancelled, or unknown delegation, deduplicated by `requestId`.
 
 ## Migrations, Backup, Restore & Rollback
 

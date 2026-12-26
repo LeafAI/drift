@@ -620,7 +620,7 @@ export class Controller {
       }
       this.set(updates);
     } catch {
-      // Older servers without `provider/list` simply omit the provider list.
+      // Older servers without `_cc.leafai/provider/list` simply omit the provider list.
     }
   }
 

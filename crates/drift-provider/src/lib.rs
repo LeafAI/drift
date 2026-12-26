@@ -762,7 +762,7 @@ pub trait TextGenerator: Send + Sync {
 
     /// Replaces the underlying provider when this generator is a
     /// hot-swappable wrapper ([`HotSwapProvider`]); all other implementors
-    /// return an error. Used by ACP `provider/set` to switch providers at
+    /// return an error. Used by ACP `_cc.leafai/provider/set` to switch providers at
     /// runtime without restarting the process. Default: not swappable.
     fn swap(&self, _next: SharedProvider) -> DriftProviderResult<()> {
         Err(DriftProviderError::InvalidConfig("provider is not hot-swappable".into()))
@@ -838,7 +838,7 @@ pub async fn acquire_generator(provider: &SharedProvider) -> GenerationHandle {
 }
 
 /// A [`TextGenerator`] wrapper whose inner provider can be replaced at
-/// runtime (ACP `provider/set`). Turn code locks the outer
+/// runtime (ACP `_cc.leafai/provider/set`). Turn code locks the outer
 /// `Arc<Mutex<dyn TextGenerator>>` as usual and generates through the
 /// wrapper, which delegates to the *current* inner provider; a swap simply
 /// stores a new inner handle — in-flight generations are unaffected (they
