@@ -533,6 +533,44 @@ async fn requests_that_cannot_be_served_say_why() {
     assert_eq!(newest["result"]["hasMore"], false);
 }
 
+/// ACP reserves names without a leading underscore, so every method drift adds must have one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drifts_own_methods_answer_to_their_prefixed_names() {
+    let server = Server::offline().await;
+    let mut client = Client::connect(&server).await;
+    let session = new_session(&mut client, &server).await;
+    for method in ["provider/list", "session/plan", "workspace/inventory", "project/list"] {
+        let name = format!("_cc.leafai/{method}");
+        let answer = client.call(&name, json!({ "sessionId": session })).await;
+        assert!(answer.get("error").is_none(), "{name}: {answer}");
+    }
+}
+
+#[test]
+fn no_method_drift_adds_is_named_as_if_it_were_part_of_the_protocol() {
+    // In the protocol's own vocabulary, though handled by drift's extension dispatch.
+    const OF_THE_PROTOCOL: &[&str] = &["session/set_model"];
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut checked = 0;
+    for file in std::fs::read_dir(sources).unwrap().map(|entry| entry.unwrap().path()) {
+        if file.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for declaration in text.split("const ").skip(1) {
+            let Some((name, rest)) = declaration.split_once(": &str =") else { continue };
+            if !name.ends_with("_METHOD") || name.contains(char::is_whitespace) {
+                continue;
+            }
+            let value = rest.split('"').nth(1).unwrap();
+            let ok = value.starts_with("_cc.leafai/") || OF_THE_PROTOCOL.contains(&value);
+            assert!(ok, "{}: {name} = {value:?} needs the _cc.leafai/ prefix", file.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 30, "found only {checked} method names: has the declaration style changed?");
+}
+
 /// A session large enough that restoring and replaying it takes a while.
 fn long_history(messages: usize) -> Vec<Value> {
     let filler = "lorem ipsum dolor sit amet ".repeat(40);
@@ -781,42 +819,4 @@ async fn a_request_already_sent_is_carried_out_when_the_connection_is_reset() {
         drop(ws);
     })
     .await;
-}
-
-/// ACP reserves names without a leading underscore, so every method drift adds must have one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drifts_own_methods_answer_to_their_prefixed_names() {
-    let server = Server::offline().await;
-    let mut client = Client::connect(&server).await;
-    let session = new_session(&mut client, &server).await;
-    for method in ["provider/list", "session/plan", "workspace/inventory", "project/list"] {
-        let name = format!("_cc.leafai/{method}");
-        let answer = client.call(&name, json!({ "sessionId": session })).await;
-        assert!(answer.get("error").is_none(), "{name}: {answer}");
-    }
-}
-
-#[test]
-fn no_method_drift_adds_is_named_as_if_it_were_part_of_the_protocol() {
-    // In the protocol's own vocabulary, though handled by drift's extension dispatch.
-    const OF_THE_PROTOCOL: &[&str] = &["session/set_model"];
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut checked = 0;
-    for file in std::fs::read_dir(sources).unwrap().map(|entry| entry.unwrap().path()) {
-        if file.extension().is_none_or(|e| e != "rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
-        for declaration in text.split("const ").skip(1) {
-            let Some((name, rest)) = declaration.split_once(": &str =") else { continue };
-            if !name.ends_with("_METHOD") || name.contains(char::is_whitespace) {
-                continue;
-            }
-            let value = rest.split('"').nth(1).unwrap();
-            let ok = value.starts_with("_cc.leafai/") || OF_THE_PROTOCOL.contains(&value);
-            assert!(ok, "{}: {name} = {value:?} needs the _cc.leafai/ prefix", file.display());
-            checked += 1;
-        }
-    }
-    assert!(checked > 30, "found only {checked} method names: has the declaration style changed?");
 }
