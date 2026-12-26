@@ -33,7 +33,9 @@ async fn free_port() -> u16 {
     loop {
         let step = NEXT.fetch_add(1, Ordering::Relaxed);
         let offset = (std::process::id() as u16).wrapping_mul(131).wrapping_add(step) % 20_000;
-        let port = 30_000 + offset;
+        // Below the ephemeral range (from 32768 on Linux): a port there can be taken by some
+        // outgoing connection between this check and the server binding it.
+        let port = 10_000 + offset;
         if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
             return port;
         }
