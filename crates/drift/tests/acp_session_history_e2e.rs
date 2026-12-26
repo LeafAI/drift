@@ -782,3 +782,99 @@ async fn a_request_already_sent_is_carried_out_when_the_connection_is_reset() {
     })
     .await;
 }
+
+// ---- going on after a lost connection -------------------------------------------------
+
+const INLINE: &str = "cc.leafai/historyInline";
+const AFTER: &str = "cc.leafai/historyAfter";
+
+/// Loads `session` with its messages in the response, and returns `_meta.history`.
+async fn load_inline(client: &mut Client, server: &Server, session: &str, after: Value) -> Value {
+    let meta = json!({ LIMIT: 4, INLINE: true, AFTER: after });
+    let params =
+        json!({ "sessionId": session, "cwd": server.cwd(), "mcpServers": [], "_meta": meta });
+    let id = client.send("session/load", params).await;
+    let (response, before) = client.until_response(id).await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(history_updates(&before, session).is_empty(), "nothing is streamed as well");
+    response["result"]["_meta"]["history"].clone()
+}
+
+fn inline_labels(history: &Value) -> Vec<String> {
+    labels(history["updates"].as_array().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_goes_on_after_the_message_a_client_names() {
+    let server = Server::offline().await;
+    server.seed("cut", &conversation(12));
+    let mut client = Client::connect(&server).await;
+
+    let first = load_inline(&mut client, &server, "cut", Value::Null).await;
+    assert_eq!(first["resumed"], false);
+    assert_eq!(first["hasMore"], true);
+    let newest = ["user:question 10", "agent:answer 10", "user:question 11", "agent:answer 11"];
+    assert_eq!(inline_labels(&first), newest);
+
+    let nothing = load_inline(&mut client, &server, "cut", first["end"].clone()).await;
+    assert_eq!((&nothing["resumed"], &nothing["returned"]), (&json!(true), &json!(0)));
+    assert_eq!(nothing["end"], first["end"]);
+
+    // More than the limit: all of what was missed, not the newest four.
+    let page = client.page("cut", &first["cursor"], 6).await;
+    let missed = load_inline(&mut client, &server, "cut", page["result"]["cursor"].clone()).await;
+    assert_eq!(missed["resumed"], true);
+    assert_eq!(missed["returned"], 9);
+    assert_eq!(inline_labels(&missed)[0], "agent:answer 7");
+
+    // The message is gone (compacted away): the newest page, and it says so.
+    let gone = json!({ "index": 3, "ts": "2020-01-01T00:00:00Z", "digest": "00" });
+    let fallback = load_inline(&mut client, &server, "cut", gone).await;
+    assert_eq!(fallback["resumed"], false);
+    assert_eq!(inline_labels(&fallback), newest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_asks_is_told_where_to_go_on_from() {
+    let llm = MockServer::start().await;
+    let reply = json!({
+        "id": "x", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+        "choices": [{ "index": 0, "finish_reason": "stop",
+                      "message": { "role": "assistant", "content": "REPLY", "tool_calls": null } }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&llm)
+        .await;
+    let server = Server::start(&llm.uri()).await;
+    let checkpoints = |frames: &[Value]| -> Vec<Value> {
+        let ours = |f: &&Value| f["method"] == "_cc.leafai/session/checkpoint";
+        frames.iter().filter(ours).map(|f| f["params"]["cursor"].clone()).collect()
+    };
+    let prompt = |session: &str, text: &str| json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+
+    let mut plain = Client::connect(&server).await;
+    let session = new_session(&mut plain, &server).await;
+    let id = plain.send("session/prompt", prompt(&session, "one")).await;
+    let (_, frames) = plain.until_response(id).await;
+    assert!(checkpoints(&frames).is_empty(), "a client that did not ask is told nothing new");
+
+    let mut asking = Client::connect(&server).await;
+    let init = json!({ "protocolVersion": 1, "clientCapabilities": {},
+                       "_meta": { "cc.leafai/historyCheckpoints": true } });
+    asking.call("initialize", init).await;
+    let id = asking.send("session/prompt", prompt(&session, "two")).await;
+    let (_, frames) = asking.until_response(id).await;
+    let told = checkpoints(&frames);
+    assert_eq!(told.len(), 2, "once with the prompt taken, once with the turn over: {frames:?}");
+    let last_text = frames.iter().rposition(|f| label(&f["params"]["update"]) == "agent:REPLY");
+    let last_told = frames.iter().rposition(|f| f["method"] == "_cc.leafai/session/checkpoint");
+    assert!(last_text.unwrap() < last_told.unwrap(), "told only once the reply was sent");
+
+    let missed = load_inline(&mut asking, &server, &session, told[0].clone()).await;
+    assert_eq!(inline_labels(&missed), ["agent:REPLY"]);
+    let missed = load_inline(&mut asking, &server, &session, told[1].clone()).await;
+    assert_eq!((&missed["resumed"], &missed["returned"]), (&json!(true), &json!(0)));
+}

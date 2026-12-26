@@ -8,6 +8,13 @@
 //!   `_meta["cc.leafai/historySince"] = <cursor>` widens that to reach back to
 //!   a message the client was already showing, for loading a session again
 //!   without losing what was on screen.
+//!   `_meta["cc.leafai/historyInline"] = true` puts the messages in the response
+//!   instead, and `_meta["cc.leafai/historyAfter"] = <cursor>` then asks for only
+//!   what came after a message: how a client that lost its connection goes on
+//!   from where it was cut off.
+//! - `_cc.leafai/session/checkpoint` tells a client that asked for it
+//!   (`_meta["cc.leafai/historyCheckpoints"]` on `initialize`) where the history
+//!   stands as a turn starts and ends: the cursor to go on from.
 //! - `_cc.leafai/session/history` returns the page before a cursor, in the
 //!   response itself rather than as notifications, so a client can put it in
 //!   front of what it has without sorting it out from live updates.
@@ -24,6 +31,10 @@ pub(crate) const SESSION_HISTORY_METHOD: &str = "_cc.leafai/session/history";
 pub(crate) const SESSION_HISTORY_CAPABILITY: &str = "cc.leafai/sessionHistory";
 pub(crate) const HISTORY_LIMIT_META_KEY: &str = "cc.leafai/historyLimit";
 pub(crate) const HISTORY_SINCE_META_KEY: &str = "cc.leafai/historySince";
+pub(crate) const HISTORY_INLINE_META_KEY: &str = "cc.leafai/historyInline";
+pub(crate) const HISTORY_AFTER_META_KEY: &str = "cc.leafai/historyAfter";
+pub(crate) const HISTORY_CHECKPOINTS_META_KEY: &str = "cc.leafai/historyCheckpoints";
+pub(crate) const SESSION_CHECKPOINT_METHOD: &str = "_cc.leafai/session/checkpoint";
 /// The key of the paging details in a `session/load` response's `_meta`.
 pub(crate) const HISTORY_META_KEY: &str = "history";
 
@@ -38,6 +49,9 @@ pub(crate) fn capability() -> Value {
         "version": 1,
         "limit": HISTORY_LIMIT_META_KEY,
         "since": HISTORY_SINCE_META_KEY,
+        "inline": HISTORY_INLINE_META_KEY,
+        "after": HISTORY_AFTER_META_KEY,
+        "checkpoints": HISTORY_CHECKPOINTS_META_KEY,
         "page": SESSION_HISTORY_METHOD,
         "maxLimit": MAX_HISTORY_LIMIT,
     })
@@ -48,6 +62,10 @@ pub(crate) fn capability() -> Value {
 pub(crate) struct LoadHistory {
     pub limit: usize,
     pub since: Option<HistoryCursor>,
+    /// The newest message the client has: send only what came after it.
+    pub after: Option<HistoryCursor>,
+    /// Put the messages in the response rather than in notifications.
+    pub inline: bool,
 }
 
 impl LoadHistory {
@@ -58,11 +76,17 @@ impl LoadHistory {
             return Ok(None);
         };
         let limit = parse_limit(limit, HISTORY_LIMIT_META_KEY)?;
-        let since = match meta.and_then(|m| m.get(HISTORY_SINCE_META_KEY)) {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(parse_cursor(value, HISTORY_SINCE_META_KEY)?),
+        let cursor = |key: &str| match meta.and_then(|m| m.get(key)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => parse_cursor(value, key).map(Some),
         };
-        Ok(Some(Self { limit, since }))
+        let since = cursor(HISTORY_SINCE_META_KEY)?;
+        let after = cursor(HISTORY_AFTER_META_KEY)?;
+        let inline = meta.and_then(|m| m.get(HISTORY_INLINE_META_KEY)) == Some(&json!(true));
+        if after.is_some() && !inline {
+            return Err(format!("{HISTORY_AFTER_META_KEY} needs {HISTORY_INLINE_META_KEY}"));
+        }
+        Ok(Some(Self { limit, since, after, inline }))
     }
 
     pub(crate) fn range(&self) -> HistoryRange<'_> {
@@ -128,6 +152,7 @@ pub(crate) fn page_details(page: &HistoryPage) -> Map<String, Value> {
     let mut details = Map::new();
     details.insert("hasMore".into(), json!(page.window.has_more));
     details.insert("cursor".into(), json!(page.window.cursor));
+    details.insert("end".into(), json!(page.end));
     details.insert("returned".into(), json!(page.messages.len()));
     details.insert("total".into(), json!(page.total));
     details
@@ -160,7 +185,10 @@ mod tests {
         let read = |limit: Value| {
             LoadHistory::from_meta(Some(&meta(json!({ HISTORY_LIMIT_META_KEY: limit }))))
         };
-        assert_eq!(read(json!(32)), Ok(Some(LoadHistory { limit: 32, since: None })));
+        assert_eq!(
+            read(json!(32)),
+            Ok(Some(LoadHistory { limit: 32, since: None, after: None, inline: false }))
+        );
         assert_eq!(read(json!(1)).unwrap().unwrap().limit, 1);
         assert_eq!(read(json!(5_000_000)).unwrap().unwrap().limit, MAX_HISTORY_LIMIT);
         assert_eq!(read(json!(u64::MAX)).unwrap().unwrap().limit, MAX_HISTORY_LIMIT);
@@ -182,12 +210,27 @@ mod tests {
         let load = LoadHistory::from_meta(Some(&request)).unwrap().unwrap();
         assert_eq!(load.since.as_ref().map(|c| c.index), Some(4));
         assert!(matches!(load.range(), HistoryRange::NewestSince(_)));
-        assert!(matches!(LoadHistory { limit: 8, since: None }.range(), HistoryRange::Newest));
+        assert_eq!(load.after, None);
 
         let malformed =
             meta(json!({ HISTORY_LIMIT_META_KEY: 8, HISTORY_SINCE_META_KEY: { "ts": 1 } }));
         let error = LoadHistory::from_meta(Some(&malformed)).unwrap_err();
         assert!(error.contains(HISTORY_SINCE_META_KEY), "{error}");
+    }
+
+    #[test]
+    fn a_load_can_go_on_after_a_cursor_with_the_messages_in_the_response() {
+        let read = |value: Value| LoadHistory::from_meta(Some(&meta(value)));
+        let inline = read(json!({ HISTORY_LIMIT_META_KEY: 8, HISTORY_INLINE_META_KEY: true }));
+        assert!(matches!(inline, Ok(Some(LoadHistory { inline: true, after: None, .. }))));
+        let after = json!({ HISTORY_LIMIT_META_KEY: 8, HISTORY_INLINE_META_KEY: true,
+                            HISTORY_AFTER_META_KEY: cursor_json() });
+        assert_eq!(read(after).unwrap().unwrap().after.map(|c| c.index), Some(4));
+        let streamed = json!({ HISTORY_LIMIT_META_KEY: 8, HISTORY_AFTER_META_KEY: cursor_json() });
+        assert!(read(streamed).unwrap_err().contains(HISTORY_INLINE_META_KEY));
+        let malformed = json!({ HISTORY_LIMIT_META_KEY: 8, HISTORY_INLINE_META_KEY: true,
+                                HISTORY_AFTER_META_KEY: "yesterday" });
+        assert!(read(malformed).unwrap_err().contains(HISTORY_AFTER_META_KEY));
     }
 
     #[test]
@@ -227,6 +270,7 @@ mod tests {
                 has_more: true,
                 cursor: Some(cursor),
             },
+            end: None,
             total: 5,
         };
         let details = Value::Object(page_details(&page));
@@ -238,6 +282,7 @@ mod tests {
         let empty = HistoryPage {
             messages: vec![],
             window: drift_core::HistoryWindow { start: 0, end: 0, has_more: false, cursor: None },
+            end: None,
             total: 0,
         };
         assert_eq!(Value::Object(page_details(&empty))["cursor"], Value::Null);

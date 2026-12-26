@@ -36,7 +36,7 @@
 //! Queue promotion adds two capability fields; progress notifications are opt-in.
 //!
 //! History paging adds one capability entry, `cc.leafai/sessionHistory`, to `initialize` in each
-//! scenario. Nothing else changed: a `session/load` that asks for no limit (as every scenario
+//! scenario; going on after a lost connection adds three opt-in keys to it. Nothing else changed: a `session/load` that asks for no limit (as every scenario
 //! here does) replays the whole history, frame for frame as recorded.
 //!
 //! To re-record from a baseline binary:
