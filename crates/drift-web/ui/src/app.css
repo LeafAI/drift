@@ -655,6 +655,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .msg.assistant { display: flex; flex-direction: column; align-items: stretch; }
 .msg-actions { display: inline-flex; align-items: center; gap: 2px; margin-top: 2px; opacity: 0.45; transition: opacity 0.15s; }
 .msg.assistant .msg-actions { align-self: flex-start; }
+.msg-time { padding: 0 6px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
 .msg-action { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); transition: background-color 0.15s, color 0.15s; }
 .msg-action:hover { background: var(--hover); color: var(--text); }

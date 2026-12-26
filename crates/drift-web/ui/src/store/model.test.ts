@@ -403,7 +403,8 @@ describe("going on after a lost connection", () => {
   const user = (text: string): SessionUpdate => ({ kind: "user_chunk", text });
   const show = (app: AppState, updates: SessionUpdate[]) => updates.reduce((a, u) => applyToSession(a, "s", u, T), app);
   const shape = (s: SessionState) => ({
-    items: s.items.map(({ key: _key, ...rest }) => rest),
+    // Times differ by how a message was seen (arrival or record), not by what it says.
+    items: s.items.map((item) => Object.fromEntries(Object.entries(item).filter(([k]) => k !== "key" && k !== "at"))),
     tools: Object.fromEntries(Object.entries(s.tools).map(([id, { startedAt: _at, ...rest }]) => [id, rest])),
   });
   const state = (app: AppState) => app.open["s"]!;
@@ -498,5 +499,22 @@ describe("going on after a lost connection", () => {
     expect(state(later.app).synced!.cursor).toEqual(at(5));
     expect(reachCheckpoint(later.app, "s", end).missed).toBe(true);
     expect(reachCheckpoint(emptyApp, "gone", end)).toEqual({ app: emptyApp, missed: false });
+  });
+});
+
+describe("message times", () => {
+  const open = (replaying: boolean): SessionState => ({ ...newSession("s"), replaying });
+  const times = (s: SessionState) => s.items.map((i) => (i.kind === "tool" ? undefined : i.at));
+
+  test("a live message is dated by its arrival and keeps that time while it grows", () => {
+    let s = applyUpdate(open(false), { kind: "agent_chunk", text: "a" }, 1000);
+    s = applyUpdate(s, { kind: "agent_chunk", text: "b" }, 2000);
+    expect(times(s)).toEqual([1000]);
+  });
+
+  test("a replayed message takes the recorded time, or none", () => {
+    let s = applyUpdate(open(true), { kind: "user_chunk", text: "q", at: 5 }, 9000);
+    s = applyUpdate(s, { kind: "agent_chunk", text: "a" }, 9000);
+    expect(times(s)).toEqual([5, undefined]);
   });
 });

@@ -66,6 +66,8 @@ pub enum HistoryRange<'a> {
 pub struct HistoryPage {
     /// `window.start..window.end` of the session's history, oldest first.
     pub messages: Vec<Message>,
+    /// When each of `messages` was recorded, in the same order.
+    pub times: Vec<DateTime<Utc>>,
     pub window: HistoryWindow,
     /// Names the newest message the session held when the page was taken: a
     /// client that has the page can later ask for what came after it.

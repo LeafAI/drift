@@ -1199,6 +1199,23 @@ fn output_limit_notice(detail: &str) -> String {
     )
 }
 
+/// Marks a replayed message chunk with when its message was recorded.
+fn stamped(mut update: SessionUpdate, at: Option<&chrono::DateTime<chrono::Utc>>) -> SessionUpdate {
+    if let (
+        Some(at),
+        SessionUpdate::UserMessageChunk(chunk)
+        | SessionUpdate::AgentMessageChunk(chunk)
+        | SessionUpdate::AgentThoughtChunk(chunk),
+    ) = (at, &mut update)
+    {
+        chunk.meta.get_or_insert_default().insert(
+            crate::session_history::TIMESTAMP_META_KEY.to_string(),
+            serde_json::Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+    }
+    update
+}
+
 /// Adds `notice` to a tool result's content so it reaches the model with
 /// that result: as a `drift_notice` field on an object, or by wrapping any
 /// other JSON value as `{ "result": <value>, "drift_notice": notice }`.
@@ -3195,12 +3212,14 @@ impl AcpServer {
         state: &ServerState,
         session_id: &DriftSessionId,
         connection: &ConnectionTo<Client>,
-        page: Option<Vec<Message>>,
+        page: Option<drift_core::history::HistoryPage>,
     ) {
-        let messages = match page {
-            Some(messages) => messages,
+        // Times only come with a page: a client that asked for none gets the
+        // replay exactly as before.
+        let (messages, times) = match page {
+            Some(page) => (page.messages, page.times),
             None => match state.session_manager.get_messages(session_id).await {
-                Ok(m) => m,
+                Ok(m) => (m, Vec::new()),
                 Err(e) => {
                     warn!("Failed to load messages to replay for session {}: {}", session_id.0, e);
                     return;
@@ -3215,7 +3234,7 @@ impl AcpServer {
                 warn!("Failed to replay a session/update for session {}: {}", session_id.0, e);
             }
         };
-        Self::replay_messages(state, session_id, &messages, &mut send).await;
+        Self::replay_messages(state, session_id, &messages, &times, &mut send).await;
     }
 
     /// Renders `messages` (all of a session's history, or one page of it) as the
@@ -3229,9 +3248,9 @@ impl AcpServer {
         state: &ServerState,
         session_id: &DriftSessionId,
         messages: &[Message],
+        times: &[chrono::DateTime<chrono::Utc>],
         emit: &mut (dyn FnMut(SessionUpdate) + Send),
     ) {
-        let mut send = |update: SessionUpdate| emit(update);
         let has_results = messages.iter().any(|m| matches!(m, Message::Tool(_)));
         // File changes persisted when the calls ran, keyed by tool-call id, so a
         // reloaded session shows the same diffs the live one did. Loaded once; a
@@ -3267,6 +3286,7 @@ impl AcpServer {
             if index > 0 && index % REPLAY_YIELD_EVERY == 0 {
                 tokio::task::yield_now().await;
             }
+            let mut send = |update: SessionUpdate| emit(stamped(update, times.get(index)));
             match StoredMessage::from(message) {
                 StoredMessage::System { .. } => {}
                 StoredMessage::User { content, media } => {
@@ -3965,7 +3985,6 @@ impl AcpServer {
                 serde_json::Value::Object(crate::session_history::page_details(page)),
             );
         }
-        let page = page.map(|page| page.messages);
         let replay_first = req
             .meta
             .as_ref()
@@ -4020,7 +4039,7 @@ impl AcpServer {
             },
         };
         let mut updates = Vec::new();
-        Self::replay_messages(state, session_id, &page.messages, &mut |update| {
+        Self::replay_messages(state, session_id, &page.messages, &page.times, &mut |update| {
             updates.push(update)
         })
         .await;
@@ -4079,7 +4098,7 @@ impl AcpServer {
             })?;
 
         let mut updates = Vec::new();
-        Self::replay_messages(state, &session_id, &page.messages, &mut |update| {
+        Self::replay_messages(state, &session_id, &page.messages, &page.times, &mut |update| {
             updates.push(update)
         })
         .await;

@@ -23,8 +23,9 @@ import type {
 } from "../acp/types";
 
 export type ChatItem =
-  | { readonly kind: "user"; readonly key: string; readonly text: string }
-  | { readonly kind: "assistant"; readonly key: string; readonly text: string; readonly thought: string }
+  /** `at`: wall-clock ms of the message. Absent when nobody knows it. */
+  | { readonly kind: "user"; readonly key: string; readonly text: string; readonly at?: number }
+  | { readonly kind: "assistant"; readonly key: string; readonly text: string; readonly thought: string; readonly at?: number }
   | { readonly kind: "tool"; readonly key: string; readonly id: string };
 
 export interface ToolRecord {
@@ -143,7 +144,7 @@ function lastItem(s: SessionState): ChatItem | undefined {
  * A chunk after a tool call or a user message starts a new message, so the
  * transcript keeps the order things happened in.
  */
-function appendAssistant(s: SessionState, text: string, field: "text" | "thought"): SessionState {
+function appendAssistant(s: SessionState, text: string, field: "text" | "thought", at: number | undefined): SessionState {
   const last = lastItem(s);
   if (last?.kind === "assistant") {
     const grown: ChatItem = { ...last, [field]: last[field] + text };
@@ -154,17 +155,26 @@ function appendAssistant(s: SessionState, text: string, field: "text" | "thought
     key,
     text: field === "text" ? text : "",
     thought: field === "thought" ? text : "",
+    ...(at !== undefined && { at }),
   }));
 }
 
-function appendUser(s: SessionState, text: string): SessionState {
+function appendUser(s: SessionState, text: string, at: number | undefined): SessionState {
   const last = lastItem(s);
   // A user message arrives as one or more chunks; consecutive chunks are one
   // message. (Two separate prompts are separated by the reply between them.)
   if (last?.kind === "user") {
     return { ...s, items: [...s.items.slice(0, -1), { ...last, text: last.text + text }] };
   }
-  return withKey(s, (key) => ({ kind: "user", key, text }));
+  return withKey(s, (key) => ({ kind: "user", key, text, ...(at !== undefined && { at }) }));
+}
+
+/**
+ * The time of a message chunk: what the server recorded, else its arrival. A
+ * replayed chunk without one stays undated, since its arrival says nothing.
+ */
+function timeFor(s: SessionState, at: number | undefined, now: number): number | undefined {
+  return at ?? (s.replaying ? undefined : now);
 }
 
 /**
@@ -178,11 +188,11 @@ function appendUser(s: SessionState, text: string): SessionState {
 export function applyUpdate(s: SessionState, update: SessionUpdate, now: number): SessionState {
   switch (update.kind) {
     case "user_chunk":
-      return appendUser(s, update.text);
+      return appendUser(s, update.text, timeFor(s, update.at, now));
     case "agent_chunk":
-      return appendAssistant(s, update.text, "text");
+      return appendAssistant(s, update.text, "text", timeFor(s, update.at, now));
     case "thought_chunk":
-      return appendAssistant(s, update.text, "thought");
+      return appendAssistant(s, update.text, "thought", timeFor(s, update.at, now));
 
     case "tool_call": {
       const known = s.tools[update.id];
@@ -342,7 +352,7 @@ export function prependHistory(
   const s = app.open[id];
   if (!s?.history) return app;
 
-  let page: SessionState = { ...newSession(id), nextKey: s.history.nextKey };
+  let page: SessionState = { ...newSession(id), nextKey: s.history.nextKey, replaying: true };
   for (const update of updates) page = applyUpdate(page, update, now);
 
   const history: HistoryState = { ...position, loading: false, nextKey: page.nextKey };
@@ -408,7 +418,7 @@ export function catchUp(
   const s = app.open[id];
   if (!s) return app;
   const base: Transcript = loaded.resumed && s.synced ? s.synced : { items: [], tools: {} };
-  let next: SessionState = { ...s, items: base.items, tools: base.tools };
+  let next: SessionState = { ...s, items: base.items, tools: base.tools, replaying: true };
   for (const update of loaded.updates) next = applyUpdate(next, update, now);
 
   const known = s.synced?.items.length ?? 0;
@@ -505,10 +515,11 @@ function sameText(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
 
 /** `a` and `b`, two pieces of one message, as the one item a replay makes of them. */
 function mergeText(a: ChatItem, b: ChatItem): ChatItem {
+  // One message again: it keeps the time it started.
   if (a.kind === "assistant" && b.kind === "assistant") {
-    return { ...b, text: a.text + b.text, thought: a.thought + b.thought };
+    return { ...b, ...(a.at !== undefined && { at: a.at }), text: a.text + b.text, thought: a.thought + b.thought };
   }
-  return a.kind === "user" && b.kind === "user" ? { ...b, text: a.text + b.text } : b;
+  return a.kind === "user" && b.kind === "user" ? { ...b, ...(a.at !== undefined && { at: a.at }), text: a.text + b.text } : b;
 }
 
 /**
@@ -608,10 +619,10 @@ export function setModes(app: AppState, id: string, modes: ModeState | null): Ap
 }
 
 /** Adds the user's own message the moment it is sent, before the server echoes anything. */
-export function addLocalUserMessage(app: AppState, id: string, text: string): AppState {
+export function addLocalUserMessage(app: AppState, id: string, text: string, at = Date.now()): AppState {
   const s = app.open[id];
   if (!s) return app;
-  return { ...app, open: { ...app.open, [id]: withKey(s, (key) => ({ kind: "user", key, text })) } };
+  return { ...app, open: { ...app.open, [id]: withKey(s, (key) => ({ kind: "user", key, text, at })) } };
 }
 
 export function removeSession(app: AppState, id: string): AppState {
