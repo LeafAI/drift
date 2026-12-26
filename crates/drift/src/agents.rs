@@ -294,9 +294,10 @@ mod tests {
     }
 
     #[test]
-    fn splitting_keeps_the_generic_prompt_well_under_the_old_single_prompt() {
+    fn the_generic_prompt_stays_short() {
+        // It is sent with every model call, so each rule has to earn its place.
         assert!(
-            builtin("coding").len() < 24_000,
+            builtin("coding").len() < 8_000,
             "generic prompt is {} bytes",
             builtin("coding").len()
         );

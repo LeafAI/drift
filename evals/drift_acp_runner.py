@@ -38,6 +38,15 @@ def send_response(proc: subprocess.Popen, msg_id: Any, result: dict[str, Any]) -
     proc.stdin.flush()
 
 
+# Sent as the comment on an `ask_user` answer: nobody is there to choose, and the
+# first option must not pass for the user's decision.
+UNATTENDED = "No user is available. This selection is automatic and is not a decision or permission from the user. Rely only on the original request."
+
+
+def is_question(params: dict[str, Any]) -> bool:
+    return ((params.get("toolCall") or {}).get("_meta") or {}).get("toolName") == "ask_user"
+
+
 def pick_allow_option(params: dict[str, Any]) -> str | None:
     """Pick the broadest allow option offered by `session/request_permission`."""
     options = params.get("options") or []
@@ -58,8 +67,10 @@ class Metrics:
         self.tool_calls = 0
         self.tool_calls_by_name: dict[str, int] = {}
         self.tool_failures = 0
+        self.tool_errors: list[str] = []
         self.permission_requests = 0
         self.startup_restarts = 0
+        self.questions = 0
         self.started = time.monotonic()
         self.ok = False
         self.error: str | None = None
@@ -76,9 +87,11 @@ class Metrics:
             "cache_new_tokens": self.cache_new_tokens,
             "tool_calls": self.tool_calls,
             "tool_failures": self.tool_failures,
+            "tool_errors": self.tool_errors,
             "tool_calls_by_name": dict(sorted(self.tool_calls_by_name.items())),
             "permission_requests": self.permission_requests,
             "startup_restarts": self.startup_restarts,
+            "questions": self.questions,
         }
 
     def record_update(self, update: dict[str, Any]) -> None:
@@ -96,6 +109,7 @@ class Metrics:
             self.tool_calls_by_name[name] = self.tool_calls_by_name.get(name, 0) + 1
         elif kind == "tool_call_update" and update.get("status") == "failed":
             self.tool_failures += 1
+            self.tool_errors.append(json.dumps(update.get("rawOutput"), ensure_ascii=False)[:300])
 
 
 def build_argv(args: argparse.Namespace) -> list[str]:
@@ -212,7 +226,11 @@ def run_turn(args: argparse.Namespace) -> tuple[Metrics, str, bool]:
             metrics.permission_requests += 1
             params = msg.get("params") or {}
             option = pick_allow_option(params)
-            send_response(proc, msg.get("id"), {"outcome": {"outcome": "selected", "optionId": option}})
+            answer: dict[str, Any] = {"outcome": {"outcome": "selected", "optionId": option}}
+            if is_question(params):
+                metrics.questions += 1
+                answer["_meta"] = {"prompt": UNATTENDED}
+            send_response(proc, msg.get("id"), answer)
         elif method == "session/update":
             update = (msg.get("params") or {}).get("update") or {}
             metrics.record_update(update)
