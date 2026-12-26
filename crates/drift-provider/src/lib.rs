@@ -85,12 +85,11 @@ pub enum DriftProviderError {
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
-    /// The provider exhausted the max_tokens budget (e.g. during extended
-    /// thinking) without producing any visible output. Distinct from other
-    /// errors so the turn loop can surface it as "no reply" instead of
-    /// silently recording an empty assistant turn.
-    #[error("provider reached max_tokens with no visible output: {0}")]
-    MaxTokensNoOutput(String),
+    /// The response hit the output token limit and left nothing safe to use:
+    /// either no visible output (the budget went to thinking), or a tool call
+    /// that was cut off, whose arguments are incomplete and must not run.
+    #[error("the model reached its max_tokens output limit before finishing: {detail}")]
+    MaxTokensNoOutput { detail: String, usage: Option<TokenUsage>, model: Option<String> },
 
     /// An explicit provider refusal, possibly with billable usage. Never retry it.
     #[error(
@@ -101,11 +100,42 @@ pub enum DriftProviderError {
 
 impl DriftProviderError {
     fn with_refusal_model(mut self, model_name: &str) -> Self {
-        if let Self::ProviderRefusal { model, .. } = &mut self {
+        if let Self::ProviderRefusal { model, .. } | Self::MaxTokensNoOutput { model, .. } =
+            &mut self
+        {
             *model = Some(model_name.to_owned());
         }
         self
     }
+}
+
+/// Rejects a response that ended with `stop_reason: max_tokens` and holds
+/// nothing safe to act on. Text without tool calls is an ordinary truncated
+/// reply and is kept. With tool calls the last one may be incomplete, and
+/// which one was cut is not reported, so none of them may run.
+pub(crate) fn check_max_tokens(
+    stop_reason: Option<&str>,
+    text: &str,
+    tool_calls: &[ToolCall],
+    usage: &Option<TokenUsage>,
+) -> DriftProviderResult<()> {
+    if stop_reason != Some("max_tokens") {
+        return Ok(());
+    }
+    let detail = match tool_calls.last() {
+        Some(call) => format!("a `{}` tool call was cut off", call.name),
+        None if text.trim().is_empty() => "it produced no visible output".to_string(),
+        None => {
+            tracing::warn!(text_chars = text.len(), "response truncated at max_tokens");
+            return Ok(());
+        }
+    };
+    tracing::warn!(
+        output_tokens = usage.as_ref().map(|u| u.output_tokens),
+        detail,
+        "response unusable: max_tokens reached"
+    );
+    Err(DriftProviderError::MaxTokensNoOutput { detail, usage: usage.clone(), model: None })
 }
 
 /// Result type for DriftProvider operations.

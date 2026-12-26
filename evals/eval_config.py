@@ -23,6 +23,7 @@ def minimal_config(provider: str | None = None, *, keep_profiles: bool = True) -
 
     `keep_profiles` retains the network profiles the provider names. Turn it off
     for containers, where a proxy on the host's loopback address is unreachable.
+    `DRIFT_EVAL_PROVIDER_TYPE` overrides the entry's `type` without editing the source.
     """
     path = source_config_path()
     if not path.exists():
@@ -33,6 +34,8 @@ def minimal_config(provider: str | None = None, *, keep_profiles: bool = True) -
     if entry is None:
         raise KeyError(f"provider {name!r} is not defined in {path}")
     entry = dict(entry)
+    if kind := os.environ.get("DRIFT_EVAL_PROVIDER_TYPE"):
+        entry["type"] = kind
 
     out: dict = {"default_provider": name, "providers": {name: entry}}
     credential = entry.get("credential")

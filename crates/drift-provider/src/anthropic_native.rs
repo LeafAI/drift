@@ -680,6 +680,8 @@ impl AnthropicNativeClient {
                 model: Some(self.model.clone()),
             });
         }
+        crate::check_max_tokens(response.stop_reason.as_deref(), &text, &tool_calls, &usage)
+            .map_err(|e| e.with_refusal_model(&self.model))?;
 
         let is_finished = response
             .stop_reason
@@ -947,27 +949,7 @@ impl AnthropicNativeClient {
             return Err(DriftProviderError::ProviderRefusal { usage, model: None });
         }
 
-        // Max-tokens guard: stop_reason=max_tokens with no visible output.
-        if stop_reason.as_deref() == Some("max_tokens") {
-            if text.trim().is_empty() && tool_calls.is_empty() {
-                tracing::warn!(
-                    output_tokens = usage.as_ref().map(|u| u.output_tokens).unwrap_or(0),
-                    reasoning_chars = reasoning.len(),
-                    "provider exhausted max_tokens during thinking with no visible output"
-                );
-                return Err(DriftProviderError::MaxTokensNoOutput(format!(
-                    "the model exhausted its max_tokens budget before producing any visible \
-                     output ({} reasoning characters were generated). Increase max_tokens or \
-                     retry with a narrower prompt.",
-                    reasoning.len()
-                )));
-            }
-            tracing::warn!(
-                text_chars = text.len(),
-                tool_calls = tool_calls.len(),
-                "response truncated at max_tokens; keeping partial output"
-            );
-        }
+        crate::check_max_tokens(stop_reason.as_deref(), &text, &tool_calls, &usage)?;
 
         Ok(GenerateResponse {
             provider_replay: None,
@@ -2258,6 +2240,34 @@ mod tests {
         assert!(result.text.contains("Here is the answer."));
     }
 
+    /// A `file_write` cut off mid-argument arrives without its `content`.
+    #[test]
+    fn a_tool_call_cut_off_at_max_tokens_is_never_returned_for_execution() {
+        let client = make_client();
+        let response = |content| NativeResponse {
+            id: "msg_01".into(),
+            content,
+            model: "m".into(),
+            stop_reason: Some("max_tokens".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+        let cut = response(vec![
+            NativeContentBlock::Text { text: "Writing it now.".into() },
+            NativeContentBlock::ToolUse {
+                id: "t".into(),
+                name: "file_write".into(),
+                input: serde_json::json!({"path": "a.py"}),
+            },
+        ]);
+        let err = client.response_to_generate_response(&cut).unwrap_err();
+        assert!(matches!(err, DriftProviderError::MaxTokensNoOutput { usage: Some(_), .. }));
+        assert!(err.to_string().contains("`file_write` tool call was cut off"), "{err}");
+
+        let empty = client.response_to_generate_response(&response(vec![])).unwrap_err();
+        assert!(empty.to_string().contains("no visible output"), "{empty}");
+    }
+
     #[test]
     fn response_to_generate_response_max_tokens_not_finished() {
         let client = make_client();
@@ -2439,7 +2449,7 @@ event: message_stop\ndata: {}\n\n";
             .expect_err("max_tokens with no visible output must yield Err");
         let msg = err.to_string();
         assert!(
-            matches!(err, DriftProviderError::MaxTokensNoOutput(_)),
+            matches!(err, DriftProviderError::MaxTokensNoOutput { usage: Some(ref u), .. } if u.output_tokens == 4096),
             "expected MaxTokensNoOutput, got: {msg}"
         );
         assert!(msg.contains("max_tokens"), "error must name the cause, got: {msg}");

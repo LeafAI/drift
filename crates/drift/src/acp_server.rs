@@ -1183,6 +1183,16 @@ pub(crate) fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
 }
 
 /// Renders a tool result value as display text for a tool-call content block.
+/// Tells the model its last response was discarded at the output token limit.
+fn output_limit_notice(detail: &str) -> String {
+    format!(
+        "[drift] Your last response reached the output token limit and was discarded: {detail}. \
+         None of its tool calls ran. Do not repeat it at the same length. Think briefly, and \
+         build large files in parts: write the first part with `file_write`, then add the rest \
+         with several `file_append` calls, each in a separate response."
+    )
+}
+
 /// Adds `notice` to a tool result's content so it reaches the model with
 /// that result: as a `drift_notice` field on an object, or by wrapping any
 /// other JSON value as `{ "result": <value>, "drift_notice": notice }`.
@@ -6047,6 +6057,10 @@ impl AcpServer {
         // still surfaces its error rather than spinning forever.
         let mut consecutive_transients: u32 = 0;
         const MAX_TRANSIENT_RETRIES: u32 = 3;
+        // Consecutive responses that hit the output token limit with nothing
+        // usable, reset by any completed generation.
+        let mut consecutive_output_limits: u32 = 0;
+        const MAX_OUTPUT_LIMIT_RETRIES: u32 = 2;
         // Opt-in (`/nudge plan-not-empty-once`) one-shot plan continuation:
         // disabled unless the user explicitly configures it. When enabled,
         // fires at most once per turn so a model genuinely waiting on the
@@ -6204,7 +6218,8 @@ impl AcpServer {
             let (usage, model_used) = match &result {
                 Ok(response) => (response.usage.as_ref(), response.model_used.as_deref()),
                 Err(AcpServerError::ProviderError(
-                    drift_provider::DriftProviderError::ProviderRefusal { usage, model },
+                    drift_provider::DriftProviderError::ProviderRefusal { usage, model }
+                    | drift_provider::DriftProviderError::MaxTokensNoOutput { usage, model, .. },
                 )) => (usage.as_ref(), model.as_deref()),
                 _ => (None, None),
             };
@@ -6302,6 +6317,23 @@ impl AcpServer {
                 other => other,
             };
 
+            // The response ran into the output limit and nothing of it was
+            // used. Left alone the model repeats the same oversized answer, so
+            // say what happened and ask for smaller steps, a bounded number of
+            // times.
+            if let Err(AcpServerError::ProviderError(
+                drift_provider::DriftProviderError::MaxTokensNoOutput { detail, .. },
+            )) = &result
+                && consecutive_output_limits < MAX_OUTPUT_LIMIT_RETRIES
+            {
+                consecutive_output_limits += 1;
+                state
+                    .session_manager
+                    .add_message(session_id, Message::User(output_limit_notice(detail).into()))
+                    .await?;
+                continue;
+            }
+
             // HTTP 429 (rate limited / overloaded) handling. The 429 detail is
             // always surfaced to the user — nudge or not — because the raw
             // error would otherwise only show up as a generic turn failure.
@@ -6311,6 +6343,7 @@ impl AcpServer {
             // backoff counter.
             let response = match result {
                 Ok(resp) => {
+                    consecutive_output_limits = 0;
                     consecutive_rate_limits = 0;
                     consecutive_transients = 0;
                     resp
@@ -11965,6 +11998,56 @@ mod tests {
         );
     }
 
+    /// A response discarded at the output limit is explained to the model and
+    /// retried, its tokens are counted, and the retries are bounded.
+    #[tokio::test]
+    async fn a_response_cut_off_at_the_output_limit_is_explained_and_retried_a_bounded_number_of_times()
+     {
+        let cut = || {
+            Err(DriftProviderError::MaxTokensNoOutput {
+                detail: "a `file_write` tool call was cut off".into(),
+                usage: Some(drift_provider::TokenUsage {
+                    output_tokens: 100,
+                    ..Default::default()
+                }),
+                model: None,
+            })
+        };
+        let run = |results: Vec<DriftProviderResult<GenerateResponse>>| async move {
+            let provider = QueueProvider { results: std::sync::Mutex::new(results.into()) };
+            let state = make_state_with_parts(
+                Arc::new(Mutex::new(provider)),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpClientManager::new()),
+            );
+            let sid = session_with_user_message(&state, "limit").await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let out =
+                AcpServer::run_tool_calling_loop(state.clone(), &sid, None, Some(tx), None, None)
+                    .await;
+            let mut usage_updates = 0;
+            while let Ok(n) = rx.try_recv() {
+                usage_updates += usize::from(matches!(n.update, SessionUpdate::UsageUpdate(_)));
+            }
+            let msgs = state.session_manager.get_messages(&sid).await.unwrap();
+            let notices = msgs
+                .iter()
+                .filter(|m| {
+                    matches!(m, Message::User(u) if u.content.to_string().contains("`file_write` tool call was cut off"))
+                })
+                .count();
+            (out, notices, usage_updates)
+        };
+
+        let (out, notices, usage_updates) = run(vec![cut(), Ok(text_only_response("done"))]).await;
+        assert_eq!(out.expect("recovers"), "done");
+        assert_eq!((notices, usage_updates), (1, 1));
+
+        let (out, notices, usage_updates) = run(vec![cut(), cut(), cut()]).await;
+        assert!(out.expect_err("gives up").to_string().contains("max_tokens"));
+        assert_eq!((notices, usage_updates), (2, 3));
+    }
+
     /// Three identical failing edits in a row: the third tool result carries
     /// the stall notice, the earlier ones do not, and the turn still ends
     /// normally once the model stops calling tools.
@@ -12072,10 +12155,9 @@ mod tests {
     /// client, so any rewriting here would hide the actual cause from the user.
     #[tokio::test]
     async fn provider_error_propagates_verbatim() {
-        let concrete = "the model exhausted its max_tokens budget before producing any \
-                        visible output (3997 reasoning characters were generated)";
+        let concrete = "the model endpoint rejected the request: unknown field `foo`";
         let mut q = std::collections::VecDeque::new();
-        q.push_back(Err(DriftProviderError::MaxTokensNoOutput(concrete.to_string())));
+        q.push_back(Err(DriftProviderError::InitializationError(concrete.to_string())));
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let session_manager = SessionManager::new();

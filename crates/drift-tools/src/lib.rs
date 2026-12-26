@@ -323,6 +323,7 @@ pub mod mcp_config;
 pub mod permission_prompt;
 pub mod plugin_content;
 pub mod plugins_config;
+pub mod process_group;
 pub mod tools;
 pub mod user_prompt;
 
