@@ -47,6 +47,7 @@ mod quota_regression;
 pub(crate) mod result_trim;
 pub mod run;
 mod session_history;
+mod session_lanes;
 pub mod shell_escape;
 pub mod slash;
 mod stall_detector;

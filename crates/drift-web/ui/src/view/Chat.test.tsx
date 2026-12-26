@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newSession, type HistoryState, type SessionState } from "../store/model";
-import { Chat } from "./Chat";
+import { applyUpdate, newSession, type HistoryState, type SessionState } from "../store/model";
+import { Chat, groupItems, sameTools } from "./Chat";
 
 const CURSOR = { index: 9, ts: "2026-01-01T00:00:09Z", digest: "d9" };
 
@@ -60,5 +60,28 @@ describe("the top of a transcript with older history on the server", () => {
   test("offline, the button is withheld rather than left to fail", () => {
     const html = renderToStaticMarkup(<Chat session={session({})} connected={false} onLoadOlder={() => {}} />);
     expect(html).not.toContain("Load earlier messages");
+  });
+});
+
+describe("redrawing only what changed", () => {
+  const call = (id: string) => ({ kind: "tool_call", id, title: "shell", toolKind: "execute", status: "in_progress" }) as const;
+  const before = [
+    { kind: "user_chunk", text: "q" } as const, { kind: "agent_chunk", text: "a" } as const, call("c1"),
+    { kind: "user_chunk", text: "q2" } as const, { kind: "agent_chunk", text: "stream" } as const,
+  ].reduce((s, u) => applyUpdate(s, u, 1), newSession("s1"));
+
+  test("a streamed chunk replaces the last message and leaves every other item as it was", () => {
+    // The rows are memoised on these objects: a copy would redraw the row for nothing.
+    const after = applyUpdate(before, { kind: "agent_chunk", text: "ed" }, 2);
+    const [old, now] = [groupItems(before.items), groupItems(after.items)];
+    expect(now.map((g, i) => g.kind === "tools" || g === old[i])).toEqual([true, true, true, true, false]);
+    expect(sameTools({ tools: [before.tools["c1"]!] }, { tools: [after.tools["c1"]!] })).toBe(true);
+  });
+
+  test("a tool group is redrawn when one of its calls changes or a call joins it", () => {
+    const done = applyUpdate(before, { kind: "tool_call_update", id: "c1", status: "completed" }, 2);
+    const [c1, c1Done] = [before.tools["c1"]!, done.tools["c1"]!];
+    expect(sameTools({ tools: [c1] }, { tools: [c1Done] })).toBe(false);
+    expect(sameTools({ tools: [c1] }, { tools: [c1, c1Done] })).toBe(false);
   });
 });

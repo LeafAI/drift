@@ -5,6 +5,7 @@
 
 use crate::acp_permission::PermissionRuntime;
 use crate::config::CompactionConfig;
+use crate::session_lanes::{LIST_LANE, NEW_SESSION_LANE, OTHER_LANE, SessionLanes};
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
     ClientCapabilities, CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk,
@@ -2293,17 +2294,19 @@ impl AcpServer {
         let epoch_resume = epoch.clone();
         let epoch_dispatch = epoch.clone();
         let epoch_list = epoch.clone();
-        // One per connection: `session/load` runs off the dispatch loop, and this keeps the
-        // connection's other requests for the same session behind it. See `LoadGate`.
-        let load_gate = crate::session_history::LoadGate::default();
-        let gate_load = load_gate.clone();
-        let gate_resume = load_gate.clone();
-        let gate_close = load_gate.clone();
-        let gate_delete = load_gate.clone();
-        let gate_mode = load_gate.clone();
-        let gate_config = load_gate.clone();
-        let gate_prompt = load_gate.clone();
-        let gate_dispatch = load_gate;
+        // One per connection. The handlers below run in the dispatch loop, which reads the
+        // next frame only when they return: anything that may wait goes in a lane.
+        let lanes = SessionLanes::new(epoch.revoked.clone());
+        let lanes_new = lanes.clone();
+        let lanes_load = lanes.clone();
+        let lanes_resume = lanes.clone();
+        let lanes_close = lanes.clone();
+        let lanes_list = lanes.clone();
+        let lanes_delete = lanes.clone();
+        let lanes_mode = lanes.clone();
+        let lanes_config = lanes.clone();
+        let lanes_prompt = lanes.clone();
+        let lanes_dispatch = lanes.clone();
 
         Agent
             .builder()
@@ -2334,11 +2337,11 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_session.clone();
                     let epoch = epoch_session.clone();
-                    async move {
-                        Self::handle_new_session(state, new_session, responder, connection, epoch)
-                            .await;
-                        Ok(())
-                    }
+                    lanes_new.run(
+                        NEW_SESSION_LANE,
+                        Self::handle_new_session(state, new_session, responder, connection, epoch),
+                    );
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2353,7 +2356,7 @@ impl AcpServer {
                     // opening several sessions got them strictly one after another. The
                     // place in line is taken here, in arrival order; the work runs beside
                     // the dispatch loop.
-                    let mut turn = gate_load.begin(load_session.session_id.0.as_ref());
+                    let mut turn = lanes_load.enter(load_session.session_id.0.as_ref());
                     async move {
                         let spawn_conn = connection.clone();
                         let task = async move {
@@ -2383,19 +2386,18 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_resume.clone();
                     let epoch = epoch_resume.clone();
-                    let loaded = gate_resume.settled(resume_session.session_id.0.as_ref());
-                    async move {
-                        loaded.await;
+                    let session = resume_session.session_id.0.to_string();
+                    lanes_resume.run(
+                        &session,
                         Self::handle_resume_session(
                             state,
                             resume_session,
                             responder,
                             connection,
                             epoch,
-                        )
-                        .await;
-                        Ok(())
-                    }
+                        ),
+                    );
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2405,19 +2407,18 @@ impl AcpServer {
                       _connection| {
                     let state = state_close.clone();
                     let epoch = epoch_close.clone();
-                    let loaded = gate_close.settled(close_session.session_id.0.as_ref());
-                    async move {
-                        loaded.await;
-                        if !state.connections.permits(close_session.session_id.0.as_ref(), &epoch) {
+                    let session = close_session.session_id.0.to_string();
+                    lanes_close.run(&session.clone(), async move {
+                        if !state.connections.permits(&session, &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
                                 "session not found or not accessible",
                             ));
-                            return Ok(());
+                            return;
                         }
                         Self::handle_close_session(state, close_session, responder, epoch).await;
-                        Ok(())
-                    }
+                    });
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2425,10 +2426,11 @@ impl AcpServer {
                 move |list_sessions: ListSessionsRequest, responder, _connection| {
                     let state = state_list.clone();
                     let epoch = epoch_list.clone();
-                    async move {
-                        Self::handle_list_sessions(state, list_sessions, responder, epoch).await;
-                        Ok(())
-                    }
+                    lanes_list.run(
+                        LIST_LANE,
+                        Self::handle_list_sessions(state, list_sessions, responder, epoch),
+                    );
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2438,20 +2440,18 @@ impl AcpServer {
                       _connection| {
                     let state = state_delete.clone();
                     let epoch = epoch_delete.clone();
-                    let loaded = gate_delete.settled(delete_session.session_id.0.as_ref());
-                    async move {
-                        loaded.await;
-                        if !state.connections.permits(delete_session.session_id.0.as_ref(), &epoch)
-                        {
+                    let session = delete_session.session_id.0.to_string();
+                    lanes_delete.run(&session.clone(), async move {
+                        if !state.connections.permits(&session, &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
                                 "session not found or not accessible",
                             ));
-                            return Ok(());
+                            return;
                         }
                         Self::handle_delete_session(state, delete_session, responder).await;
-                        Ok(())
-                    }
+                    });
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2461,19 +2461,18 @@ impl AcpServer {
                       _connection| {
                     let state = state_mode.clone();
                     let epoch = epoch_mode.clone();
-                    let loaded = gate_mode.settled(set_mode.session_id.0.as_ref());
-                    async move {
-                        loaded.await;
-                        if !state.connections.permits(set_mode.session_id.0.as_ref(), &epoch) {
+                    let session = set_mode.session_id.0.to_string();
+                    lanes_mode.run(&session.clone(), async move {
+                        if !state.connections.permits(&session, &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
                                 "session not found or not accessible",
                             ));
-                            return Ok(());
+                            return;
                         }
                         Self::handle_set_session_mode(state, set_mode, responder).await;
-                        Ok(())
-                    }
+                    });
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2485,19 +2484,18 @@ impl AcpServer {
                       _connection| {
                     let state = state_config.clone();
                     let epoch = epoch_config.clone();
-                    let loaded = gate_config.settled(set_config.session_id.0.as_ref());
-                    async move {
-                        loaded.await;
-                        if !state.connections.permits(set_config.session_id.0.as_ref(), &epoch) {
+                    let session = set_config.session_id.0.to_string();
+                    lanes_config.run(&session.clone(), async move {
+                        if !state.connections.permits(&session, &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
                                 "session not found or not accessible",
                             ));
-                            return Ok(());
+                            return;
                         }
                         Self::handle_set_config_option(state, set_config, responder).await;
-                        Ok(())
-                    }
+                    });
+                    async { Ok(()) }
                 },
                 on_receive_request!(),
             )
@@ -2517,53 +2515,31 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_prompt.clone();
                     let epoch = epoch_prompt.clone();
-                    // A turn started behind a `session/load` of the same session must not
-                    // put its output in the middle of that load's replay.
-                    let loaded = gate_prompt.settled(prompt.session_id.0.as_ref());
+                    let lanes = lanes_prompt.clone();
                     async move {
-                        // Admit in the dispatch loop, before spawning execution:
-                        // successive frames on one connection retain their arrival
-                        // order even if the worker tasks are polled out of order.
-                        let ticket = match Self::admit_prompt(&state, &prompt, &epoch).await {
-                            Ok(ticket) => ticket,
-                            Err(error) => {
-                                let _ = responder.respond_with_error(error);
-                                return Ok(());
-                            }
-                        };
-                        if let Some(ticket) = ticket.as_ref() {
-                            Self::queue_progress(&connection, &prompt, "queued", Some(ticket.id()));
+                        // Before any later frame is looked at: it narrows what they may do.
+                        if crate::agent_conn::depth_from_meta(prompt.meta.as_ref()) > 0 {
+                            state.connections.enter_peer_mode(&epoch).await;
                         }
-                        // Web clients opt in per prompt. Peers, management commands and
-                        // ordinary ACP clients retain connection-scoped cancellation.
-                        let keep_running = ticket.is_some() && !epoch.is_peer()
-                            && epoch.revoked.is_some()
-                            && prompt.meta.as_ref().and_then(|m| m.get("cc.leafai/keepRunning"))
-                                .and_then(serde_json::Value::as_bool) == Some(true);
-                        let expiry = epoch.revoked.clone().filter(|_| keep_running && epoch.owner().is_some());
-                        let spawn_conn = connection.clone();
-                        let task = async move {
-                            use futures::FutureExt;
-                            loaded.await;
-                            let handled =
-                                std::panic::AssertUnwindSafe(Self::handle_prompt_request(
-                                    state, prompt, responder, spawn_conn, epoch, ticket, expiry,
-                                ))
-                                .catch_unwind()
-                                .await;
-                            if let Err(payload) = handled {
-                                error!(
-                                    "prompt handler panicked: {}",
-                                    panic_message(payload.as_ref())
-                                );
+                        // The lane holds the prompt behind earlier requests for its session (its
+                        // output must not land in the middle of a `session/load`'s replay) and
+                        // admits successive prompts in arrival order. It is left as soon as the
+                        // prompt is queued: later requests do not wait for the turn.
+                        let session = prompt.session_id.0.to_string();
+                        lanes.run(&session, async move {
+                            let ticket = match Self::admit_prompt(&state, &prompt, &epoch).await {
+                                Ok(ticket) => ticket,
+                                Err(error) => {
+                                    let _ = responder.respond_with_error(error);
+                                    return;
+                                }
+                            };
+                            if let Some(ticket) = ticket.as_ref() {
+                                let id = Some(ticket.id());
+                                Self::queue_progress(&connection, &prompt, "queued", id);
                             }
-                            Ok::<(), AcpError>(())
-                        };
-                        if keep_running {
-                            tokio::spawn(task);
-                        } else if let Err(e) = connection.spawn(task) {
-                            error!("Failed to spawn prompt handler: {e}");
-                        }
+                            Self::spawn_prompt(state, prompt, responder, connection, epoch, ticket);
+                        });
                         Ok(())
                     }
                 },
@@ -2587,106 +2563,156 @@ impl AcpServer {
                 move |message: Dispatch, cx: ConnectionTo<Client>| {
                     let state = state_dispatch.clone();
                     let epoch = epoch_dispatch.clone();
-                    let gate_dispatch = gate_dispatch.clone();
+                    let lanes = lanes_dispatch.clone();
                     async move {
-                        match message {
+                        let (method, session) = match &message {
                             // Responses to requests *we* initiated (e.g.
                             // `session/request_permission`) must be forwarded to
                             // the awaiting task; dropping the router cancels its
                             // oneshot and the request fails with "never received".
-                            Dispatch::Response(result, router) => router.route_with_result(result),
-                            // Extension methods (currently `provider/set`) are
-                            // handled by the provider_set module; anything it
-                            // doesn't claim is fire-and-forget: erroring on
-                            // unhandled requests/notifications breaks session
-                            // resume where clients may replay cached dispatches
-                            // the server no longer cares about.
-                            other => {
-                                if let Dispatch::Request(ref req, _) = other
-                                    && let Some(session) =
-                                        req.params().get("sessionId").and_then(|v| v.as_str())
-                                {
-                                    gate_dispatch.settled(session).await;
-                                }
-                                if let Dispatch::Request(ref req, _) = other {
-                                    let m = req.method();
-                                    if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
-                                        Self::handle_session_attachment(&state, other, cx, epoch)
-                                            .await;
-                                        return Ok(());
-                                    }
-                                    if m == SESSION_PROMOTE_METHOD {
-                                        Self::handle_promote(&state, other, &epoch);
-                                        return Ok(());
-                                    }
-                                    if m == SESSION_DEQUEUE_METHOD {
-                                        Self::handle_dequeue(&state, other, &epoch);
-                                        return Ok(());
-                                    }
-                                    if m == SESSION_ENQUEUE_METHOD {
-                                        Self::handle_enqueue(&state, other, cx, epoch).await;
-                                        return Ok(());
-                                    }
-                                    if epoch.is_peer() {
-                                        if let Dispatch::Request(_, responder) = other {
-                                            let _ =
-                                                responder.respond_with_result(Err(AcpError::new(
-                                                    -32601,
-                                                    "extension not available to peer clients",
-                                                )));
-                                        }
-                                        return Ok(());
-                                    }
-                                    if m == crate::session_history::SESSION_HISTORY_METHOD {
-                                        Self::handle_session_history(&state, other, &epoch).await;
-                                        return Ok(());
-                                    }
-                                    if crate::projects::is_project_method(m) {
-                                        crate::projects::handle_dispatch(
-                                            &state,
-                                            other,
-                                            &epoch,
-                                        )
-                                        .await;
-                                        return Ok(());
-                                    }
-                                    #[cfg(feature = "web")]
-                                    if crate::web_workspace::is_workspace_store_method(m) {
-                                        crate::web_workspace::handle_dispatch(
-                                            &state,
-                                            other,
-                                            &epoch,
-                                        )
-                                        .await;
-                                        return Ok(());
-                                    }
-                                    if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
-                                        || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
-                                        || m == crate::workspace_files::SESSION_PLAN_METHOD
-                                        || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
-                                        || m == crate::workspace_files::WORKSPACE_INVENTORY_METHOD
-                                        || m
-                                            == crate::workspace_files::WORKSPACE_PROJECT_DIRS_METHOD
-                                        || m
-                                            == crate::workspace_files::WORKSPACE_PROJECT_MKDIR_METHOD
-                                    {
-                                        crate::workspace_files::handle_dispatch(
-                                            &state,
-                                            other,
-                                            epoch.owner(),
-                                        )
-                                        .await;
-                                        return Ok(());
-                                    }
-                                }
-                                crate::provider_set::handle_dispatch(&state, other).await;
-                                Ok(())
+                            Dispatch::Response(..) => {
+                                let Dispatch::Response(result, router) = message else {
+                                    return Ok(());
+                                };
+                                return router.route_with_result(result);
                             }
+                            // Fire-and-forget: erroring on unhandled notifications breaks
+                            // session resume where clients may replay cached dispatches
+                            // the server no longer cares about.
+                            Dispatch::Notification(_) => return Ok(()),
+                            Dispatch::Request(request, _) => (
+                                request.method().to_string(),
+                                request
+                                    .params()
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                            ),
+                        };
+                        // Immediate, and about a prompt that is already queued: neither waits
+                        // for anything, so neither has to wait its turn.
+                        if method == SESSION_PROMOTE_METHOD {
+                            Self::handle_promote(&state, message, &epoch);
+                            return Ok(());
                         }
+                        if method == SESSION_DEQUEUE_METHOD {
+                            Self::handle_dequeue(&state, message, &epoch);
+                            return Ok(());
+                        }
+                        // Before any later frame is looked at: it narrows what they may do.
+                        if method == SESSION_ENQUEUE_METHOD {
+                            state.connections.enter_peer_mode(&epoch).await;
+                        }
+                        lanes.run(session.as_deref().unwrap_or(OTHER_LANE), async move {
+                            Self::handle_extension(state, message, cx, epoch).await;
+                        });
+                        Ok(())
                     }
                 },
                 agent_client_protocol::on_receive_dispatch!(),
             )
+            // The peer has stopped sending: answer what it had sent before the connection ends
+            // (over stdio the process ends with it).
+            .on_close(move |_connection| async move {
+                lanes.idle().await;
+                Ok(())
+            })
+    }
+
+    /// Runs an admitted prompt's turn beside everything else on the connection.
+    fn spawn_prompt(
+        state: ServerState,
+        prompt: PromptRequest,
+        responder: agent_client_protocol::Responder<PromptResponse>,
+        connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
+        ticket: Option<crate::prompt_queue::Ticket>,
+    ) {
+        // Web clients opt in per prompt. Peers, management commands and
+        // ordinary ACP clients retain connection-scoped cancellation.
+        let keep_running = ticket.is_some()
+            && !epoch.is_peer()
+            && epoch.revoked.is_some()
+            && prompt
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("cc.leafai/keepRunning"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        let expiry = epoch.revoked.clone().filter(|_| keep_running && epoch.owner().is_some());
+        let turn_conn = connection.clone();
+        let task = async move {
+            use futures::FutureExt;
+            let handled = std::panic::AssertUnwindSafe(Self::handle_prompt_request(
+                state, prompt, responder, turn_conn, epoch, ticket, expiry,
+            ))
+            .catch_unwind()
+            .await;
+            if let Err(payload) = handled {
+                error!("prompt handler panicked: {}", panic_message(payload.as_ref()));
+            }
+            Ok::<(), AcpError>(())
+        };
+        if keep_running {
+            tokio::spawn(task);
+        } else if let Err(e) = connection.spawn(task) {
+            error!("Failed to spawn prompt handler: {e}");
+        }
+    }
+
+    /// Handles an extension request (`_cc.leafai/...`, `provider/...`): each group of methods
+    /// has a module, and `provider_set` takes what the others do not claim.
+    async fn handle_extension(
+        state: ServerState,
+        other: Dispatch,
+        cx: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
+    ) {
+        if let Dispatch::Request(ref req, _) = other {
+            let m = req.method();
+            if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
+                Self::handle_session_attachment(&state, other, cx, epoch).await;
+                return;
+            }
+            if m == SESSION_ENQUEUE_METHOD {
+                Self::handle_enqueue(&state, other, cx, epoch).await;
+                return;
+            }
+            if epoch.is_peer() {
+                if let Dispatch::Request(_, responder) = other {
+                    let _ = responder.respond_with_result(Err(AcpError::new(
+                        -32601,
+                        "extension not available to peer clients",
+                    )));
+                }
+                return;
+            }
+            if m == crate::session_history::SESSION_HISTORY_METHOD {
+                Self::handle_session_history(&state, other, &epoch).await;
+                return;
+            }
+            if crate::projects::is_project_method(m) {
+                crate::projects::handle_dispatch(&state, other, &epoch).await;
+                return;
+            }
+            #[cfg(feature = "web")]
+            if crate::web_workspace::is_workspace_store_method(m) {
+                crate::web_workspace::handle_dispatch(&state, other, &epoch).await;
+                return;
+            }
+            if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
+                || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
+                || m == crate::workspace_files::SESSION_PLAN_METHOD
+                || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
+                || m == crate::workspace_files::WORKSPACE_INVENTORY_METHOD
+                || m == crate::workspace_files::WORKSPACE_PROJECT_DIRS_METHOD
+                || m == crate::workspace_files::WORKSPACE_PROJECT_MKDIR_METHOD
+            {
+                crate::workspace_files::handle_dispatch(&state, other, epoch.owner()).await;
+                return;
+            }
+        }
+        crate::provider_set::handle_dispatch(&state, other).await;
     }
 
     /// Removes every [`ConnectionRegistry`] entry tagged with `epoch`. Thin
