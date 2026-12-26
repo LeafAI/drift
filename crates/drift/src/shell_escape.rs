@@ -174,7 +174,7 @@ pub(crate) async fn run_shell_escape_acp(
 pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill").arg("-KILL").arg(format!("-{pid}")).status();
+        drift_tools::process_group::kill_process_group(pid);
     }
     #[cfg(not(unix))]
     {

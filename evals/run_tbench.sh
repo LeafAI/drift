@@ -19,7 +19,8 @@ py=(.venv/bin/python)
 # proxy they can reach, e.g. DRIFT_CONTAINER_PROXY=http://host.docker.internal:1080
 proxy=()
 if [ -n "${DRIFT_CONTAINER_PROXY:-}" ]; then
-  for v in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do proxy+=(--ve "$v=$DRIFT_CONTAINER_PROXY"); done
+  # https only: apt uses plain http, which some proxies answer with 502.
+  for v in https_proxy HTTPS_PROXY; do proxy+=(--ve "$v=$DRIFT_CONTAINER_PROXY"); done
 fi
 job="tbench-$(cat bin/drift-x86_64.rev)-$(date +%Y%m%d-%H%M%S)"
 "${py[@]}" .venv/bin/harbor run -y -q -a harbor_drift_agent:DriftAgent -d terminal-bench@2.0 \

@@ -973,8 +973,7 @@ fn spawn_ctrl_c_watcher(
 async fn kill_shell_child(pid: u32) {
     #[cfg(unix)]
     {
-        let _ =
-            tokio::process::Command::new("kill").arg("-KILL").arg(format!("-{pid}")).status().await;
+        drift_tools::process_group::kill_process_group(pid);
     }
     #[cfg(not(unix))]
     {

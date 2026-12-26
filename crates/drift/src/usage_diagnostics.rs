@@ -43,6 +43,9 @@ impl GenerationDiagnostic {
             Err(drift_provider::DriftProviderError::ProviderRefusal { usage, model }) => {
                 (usage.as_ref(), Some("refusal"), model.as_deref())
             }
+            Err(drift_provider::DriftProviderError::MaxTokensNoOutput { usage, model, .. }) => {
+                (usage.as_ref(), Some("max_tokens"), model.as_deref())
+            }
             Err(_) => (None, None, None),
         };
         tracing::info!(

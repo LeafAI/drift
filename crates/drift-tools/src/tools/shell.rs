@@ -191,14 +191,7 @@ fn kill_child(child: &mut Child) {
     #[cfg(unix)]
     {
         // The child is its own process-group leader, so pgid == child pid.
-        let pid = child.id() as i32;
-        let killed_group = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{}", pid))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !killed_group {
+        if !crate::process_group::kill_process_group(child.id()) {
             let _ = child.kill();
         }
     }

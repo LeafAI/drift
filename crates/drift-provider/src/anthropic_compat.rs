@@ -502,32 +502,7 @@ impl AnthropicCompatClient {
             return Err(DriftProviderError::ProviderRefusal { usage, model: None });
         }
 
-        // Thinking-heavy models (e.g. kimi) spend the max_tokens budget on
-        // reasoning first; when it runs out mid-thinking the stream ends with
-        // stop_reason=max_tokens and zero text deltas. Returning Ok with empty
-        // text would surface to the user as a silent stop, so report it as an
-        // error instead. Truncation WITH visible text (or tool calls) is
-        // legitimate: keep the partial output and just warn.
-        if stop_reason.as_deref() == Some("max_tokens") {
-            if text.trim().is_empty() && tool_calls.is_empty() {
-                tracing::warn!(
-                    output_tokens = usage.as_ref().map(|u| u.output_tokens).unwrap_or(0),
-                    reasoning_chars = reasoning.len(),
-                    "provider exhausted max_tokens during thinking with no visible output"
-                );
-                return Err(DriftProviderError::MaxTokensNoOutput(format!(
-                    "the model exhausted its max_tokens budget before producing any visible \
-                     output ({} reasoning characters were generated). Increase max_tokens or \
-                     retry with a narrower prompt.",
-                    reasoning.len()
-                )));
-            }
-            tracing::warn!(
-                text_chars = text.len(),
-                tool_calls = tool_calls.len(),
-                "response truncated at max_tokens; keeping partial output"
-            );
-        }
+        crate::check_max_tokens(stop_reason.as_deref(), &text, &tool_calls, &usage)?;
 
         Ok(GenerateResponse {
             provider_replay: None,
@@ -876,6 +851,8 @@ impl AnthropicCompatClient {
                 model: Some(self.model.clone()),
             });
         }
+        crate::check_max_tokens(response.stop_reason.as_deref(), &text, &tool_calls, &usage)
+            .map_err(|e| e.with_refusal_model(&self.model))?;
 
         Ok(GenerateResponse {
             text,
@@ -1588,7 +1565,7 @@ event: message_stop\ndata: {}\n\n";
             .expect_err("max_tokens with no visible output must yield Err");
         let msg = err.to_string();
         assert!(
-            matches!(err, DriftProviderError::MaxTokensNoOutput(_)),
+            matches!(err, DriftProviderError::MaxTokensNoOutput { usage: Some(ref u), .. } if u.output_tokens == 4096),
             "expected MaxTokensNoOutput, got: {msg}"
         );
         assert!(msg.contains("max_tokens"), "error must name the cause, got: {msg}");
