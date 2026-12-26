@@ -2296,7 +2296,7 @@ impl AcpServer {
         let epoch_list = epoch.clone();
         // One per connection. The handlers below run in the dispatch loop, which reads the
         // next frame only when they return: anything that may wait goes in a lane.
-        let lanes = SessionLanes::default();
+        let lanes = SessionLanes::new(epoch.revoked.clone());
         let lanes_new = lanes.clone();
         let lanes_load = lanes.clone();
         let lanes_resume = lanes.clone();
@@ -2307,7 +2307,6 @@ impl AcpServer {
         let lanes_config = lanes.clone();
         let lanes_prompt = lanes.clone();
         let lanes_dispatch = lanes.clone();
-        let lanes_guard = lanes.guard();
 
         Agent
             .builder()
@@ -2612,12 +2611,10 @@ impl AcpServer {
                 },
                 agent_client_protocol::on_receive_dispatch!(),
             )
-            // The peer has stopped sending. What it had sent is carried out first; when the
-            // connection is torn down instead (its login ended), this is dropped with it and
-            // the guard drops what has not run.
+            // The peer has stopped sending: answer what it had sent before the connection ends
+            // (over stdio the process ends with it).
             .on_close(move |_connection| async move {
                 lanes.idle().await;
-                drop(lanes_guard);
                 Ok(())
             })
     }

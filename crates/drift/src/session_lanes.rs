@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use drift_core::agent_link::AuthorizationExpiry;
 use tokio::sync::watch;
-use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Lanes for requests that name no session. A NUL cannot occur in a session id.
 pub(crate) const NEW_SESSION_LANE: &str = "\0new";
@@ -24,8 +24,8 @@ pub(crate) const OTHER_LANE: &str = "\0other";
 #[derive(Clone, Default)]
 pub(crate) struct SessionLanes {
     state: Arc<Mutex<LaneState>>,
-    /// Cancelled when the connection is torn down: see [`SessionLanes::guard`].
-    ended: CancellationToken,
+    /// Resolves when the login that admitted the connection ends. `None`: it has none.
+    expiry: Option<AuthorizationExpiry>,
 }
 
 #[derive(Default)]
@@ -51,6 +51,10 @@ pub(crate) struct LaneTurn {
 }
 
 impl SessionLanes {
+    pub(crate) fn new(expiry: Option<AuthorizationExpiry>) -> Self {
+        Self { state: Arc::default(), expiry }
+    }
+
     /// Takes the next place in `lane`.
     pub(crate) fn enter(&self, lane: &str) -> LaneTurn {
         let (done_tx, done_rx) = watch::channel(());
@@ -64,28 +68,28 @@ impl SessionLanes {
         LaneTurn { lanes: self.clone(), lane: lane.to_string(), serial, previous, _done: done_tx }
     }
 
-    /// Runs `work` in `lane`, after everything put there before it. Dropped
-    /// unfinished if the connection is torn down first.
+    /// Runs `work` in `lane`, after everything put there before it.
+    ///
+    /// It is not tied to the connection: a request that was received is carried
+    /// out even if the connection is lost, rather than stopped halfway (a
+    /// session left half closed). Only the end of the login drops it.
     pub(crate) fn run(&self, lane: &str, work: impl Future<Output = ()> + Send + 'static) {
         let mut turn = self.enter(lane);
-        let ended = self.ended.clone();
+        let expiry = self.expiry.clone();
         tokio::spawn(async move {
             let in_turn = async {
                 turn.reached().await;
                 work.await;
             };
-            tokio::select! {
-                biased;
-                () = ended.cancelled() => {}
-                () = in_turn => {}
+            match expiry {
+                Some(expiry) => tokio::select! {
+                    biased;
+                    () = expiry => {}
+                    () = in_turn => {}
+                },
+                None => in_turn.await,
             }
         });
-    }
-
-    /// Ties the lanes to the connection: dropping the guard (the connection's
-    /// login ended, or it finished) drops whatever has not run.
-    pub(crate) fn guard(&self) -> DropGuard {
-        self.ended.clone().drop_guard()
     }
 
     /// Resolves once every lane is empty. Awaited when the peer stops sending,
@@ -240,14 +244,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_guard_drops_what_is_running_and_what_is_waiting() {
-        let lanes = SessionLanes::default();
-        let guard = lanes.guard();
+    async fn the_login_ending_drops_what_is_running_and_what_is_waiting() {
+        use futures::FutureExt;
+        let (end_login, login_ended) = oneshot::channel::<()>();
+        let lanes = SessionLanes::new(Some(login_ended.map(|_| ()).boxed().shared()));
         let (tx, mut log) = mpsc::unbounded_channel();
         let running = held(&lanes, "a", "a1", &tx);
         let _waiting = held(&lanes, "a", "a2", &tx);
         assert_eq!(next(&mut log).await, "a1");
-        drop(guard);
+        end_login.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), lanes.idle()).await.expect("all dropped");
         assert!(running.send(()).is_err(), "the running work was dropped");
         nothing_runs(&mut log).await;

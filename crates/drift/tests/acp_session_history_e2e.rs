@@ -738,19 +738,45 @@ async fn requests_for_one_session_still_run_in_the_order_they_were_sent() {
     assert!(is_active(&mut client, &session).await);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_already_sent_is_carried_out_when_the_connection_goes_away() {
+/// Sends a slow `session/close`, ends the connection with `disconnect` while it is running,
+/// and asserts that it is carried out all the same.
+async fn close_outlives_the_connection(disconnect: impl AsyncFnOnce(WsStream)) {
     let server = Server::start_with_hooks(OFFLINE, Some(SLOW_END)).await;
     let mut client = Client::connect(&server).await;
     let session = new_session(&mut client, &server).await;
+    let other = new_session(&mut client, &server).await;
     client.send("session/close", json!({ "sessionId": session })).await;
-    client.ws.close(None).await.expect("close the socket");
-    drop(client);
+    // Answered, so the server has read the close too: a reset can discard what it has not.
+    let mode = json!({ "sessionId": other, "modeId": "plan" });
+    client.call("session/set_mode", mode).await;
+    disconnect(client.ws).await;
 
-    let mut other = Client::connect(&server).await;
+    let mut observer = Client::connect(&server).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while is_active(&mut other, &session).await {
+    while is_active(&mut observer, &session).await {
         assert!(std::time::Instant::now() < deadline, "the close was dropped with the connection");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_already_sent_is_carried_out_when_the_client_disconnects() {
+    close_outlives_the_connection(async |mut ws| {
+        ws.close(None).await.expect("close the socket");
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_already_sent_is_carried_out_when_the_connection_is_reset() {
+    close_outlives_the_connection(async |ws| {
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            panic!("a plain connection")
+        };
+        #[allow(deprecated)] // Zero does not block on drop: it resets the connection.
+        tcp.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(ws);
+    })
+    .await;
 }
