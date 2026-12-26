@@ -571,6 +571,31 @@ fn no_method_drift_adds_is_named_as_if_it_were_part_of_the_protocol() {
     assert!(checked > 30, "found only {checked} method names: has the declaration style changed?");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_an_unknown_method_is_refused_and_a_notification_is_ignored() {
+    let server = Server::offline().await;
+    let mut client = Client::connect(&server).await;
+    let session = new_session(&mut client, &server).await;
+    for method in ["provider/list", "_cc.leafai/no/such_method", "nonsense"] {
+        for params in [json!({}), json!({ "sessionId": session })] {
+            let id = client.send(method, params).await;
+            let answer = timeout(Duration::from_secs(5), client.until_response(id)).await;
+            let (response, _) = answer.unwrap_or_else(|_| panic!("{method} was never answered"));
+            assert_eq!(response["error"]["code"], -32601, "{response}");
+            assert_eq!(response["error"]["data"], method, "{response}");
+        }
+    }
+
+    // Nothing may be sent back for a notification, and the connection goes on.
+    let notification = json!({ "jsonrpc": "2.0", "method": "_cc.leafai/no/such_notification",
+                               "params": { "sessionId": session } });
+    client.ws.send(Message::text(notification.to_string())).await.unwrap();
+    let id = client.send("session/list", json!({})).await;
+    let (list, before) = client.until_response(id).await;
+    assert!(list.get("error").is_none(), "{list}");
+    assert!(before.iter().all(|frame| frame.get("error").is_none()), "{before:?}");
+}
+
 /// A session large enough that restoring and replaying it takes a while.
 fn long_history(messages: usize) -> Vec<Value> {
     let filler = "lorem ipsum dolor sit amet ".repeat(40);

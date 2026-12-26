@@ -2710,7 +2710,8 @@ impl AcpServer {
     }
 
     /// Handles an extension request (`_cc.leafai/...`): each group of methods
-    /// has a module, and `provider_set` takes what the others do not claim.
+    /// has a module, and `provider_set` answers what the others do not claim, if only to say
+    /// that there is no such method.
     async fn handle_extension(
         state: ServerState,
         other: Dispatch,
