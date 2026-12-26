@@ -219,9 +219,9 @@ export function parseCheckpoint(params: unknown): { sessionId: string; checkpoin
 // ---- session updates ------------------------------------------------------------
 
 export type SessionUpdate =
-  | { readonly kind: "user_chunk"; readonly text: string }
-  | { readonly kind: "agent_chunk"; readonly text: string }
-  | { readonly kind: "thought_chunk"; readonly text: string }
+  | { readonly kind: "user_chunk"; readonly text: string; readonly at?: number }
+  | { readonly kind: "agent_chunk"; readonly text: string; readonly at?: number }
+  | { readonly kind: "thought_chunk"; readonly text: string; readonly at?: number }
   | {
       readonly kind: "tool_call";
       readonly id: string;
@@ -278,6 +278,12 @@ export function parsePermissionResolved(meta: unknown): PermissionResolved | und
   return optionId === undefined ? { approvalId, outcome } : { approvalId, outcome, optionId };
 }
 
+/** When a replayed message was recorded, if the server said. */
+function timeOf(meta: unknown): { at?: number } {
+  const at = isRecord(meta) ? Date.parse(str(meta["cc.leafai/timestamp"]) ?? "") : NaN;
+  return Number.isNaN(at) ? {} : { at };
+}
+
 /**
  * Parses a `session/update` notification's params. `null` for a kind this UI
  * does not know (so it is skipped) or for params with no usable update.
@@ -297,11 +303,11 @@ export function parseSessionUpdate(params: unknown): { sessionId: string; update
 
   switch (u.sessionUpdate) {
     case "user_message_chunk":
-      return { sessionId, update: { kind: "user_chunk", text: textOf(u.content) } };
+      return { sessionId, update: { kind: "user_chunk", text: textOf(u.content), ...timeOf(u._meta) } };
     case "agent_message_chunk":
-      return { sessionId, update: { kind: "agent_chunk", text: textOf(u.content) } };
+      return { sessionId, update: { kind: "agent_chunk", text: textOf(u.content), ...timeOf(u._meta) } };
     case "agent_thought_chunk":
-      return { sessionId, update: { kind: "thought_chunk", text: textOf(u.content) } };
+      return { sessionId, update: { kind: "thought_chunk", text: textOf(u.content), ...timeOf(u._meta) } };
     case "tool_call": {
       const id = str(u.toolCallId);
       if (!id) return null;

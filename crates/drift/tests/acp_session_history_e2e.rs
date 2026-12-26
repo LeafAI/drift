@@ -369,6 +369,15 @@ async fn a_limited_load_replays_only_the_end_and_pages_reach_the_beginning() {
     }
     assert_eq!(pages, 4, "20 more messages and the system prompt, six at a time");
     assert_eq!(labels(&collected), labels(&everything));
+    // Pages also say when each message was recorded; a full replay does not.
+    for update in &mut collected {
+        let meta = update.as_object_mut().and_then(|u| u.remove("_meta"));
+        let at = meta.as_ref().and_then(|m| m["cc.leafai/timestamp"].as_str());
+        assert!(
+            at.is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()),
+            "a paged message carries when it was recorded: {update}"
+        );
+    }
     assert_eq!(collected, everything, "a page renders a message exactly as a full replay does");
     assert!(history_updates(&client.drain().await, "long").is_empty());
 }

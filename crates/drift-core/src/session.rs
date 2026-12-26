@@ -801,6 +801,7 @@ impl SessionManager {
         };
         Ok(HistoryPage {
             messages: messages[window.start..window.end].to_vec(),
+            times: times.get(window.start..window.end).unwrap_or_default().to_vec(),
             window,
             end: cursor_at(messages, times, messages.len().wrapping_sub(1)),
             total: messages.len(),

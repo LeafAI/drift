@@ -6,6 +6,7 @@ import { t } from "../strings";
 import { formatDuration, preview } from "./format";
 import { useNow } from "./hooks";
 import { Markdown } from "./Markdown";
+import { messageTime } from "./messageTime";
 
 const ToolRow = memo(function ToolRow({ tool }: { tool: ToolRecord }) {
   const running = tool.status === "in_progress" || tool.status === "pending";
@@ -92,7 +93,12 @@ const ToolGroup = memo(function ToolGroup({ tools }: { tools: readonly ToolRecor
   );
 }, sameTools);
 
-function MessageActions({ text, role }: { text: string; role: "user" | "assistant" }) {
+function MessageTime({ at }: { at: number }) {
+  const date = new Date(at);
+  return <time className="msg-time" dateTime={date.toISOString()} title={date.toLocaleString()}>{messageTime(at)}</time>;
+}
+
+function MessageActions({ text, role, at }: { text: string; role: "user" | "assistant"; at?: number | undefined }) {
   const [textState, setTextState] = useState<"idle" | "copied" | "error">("idle");
   const [pngState, setPngState] = useState<"idle" | "copied" | "downloaded" | "error">("idle");
   const timerRef = useRef<{ text?: ReturnType<typeof setTimeout>; png?: ReturnType<typeof setTimeout> }>({});
@@ -132,6 +138,7 @@ function MessageActions({ text, role }: { text: string; role: "user" | "assistan
 
   return (
     <div className="msg-actions">
+      {at !== undefined && role === "assistant" && <MessageTime at={at} />}
       <button
         type="button"
         className={`msg-action${textState === "copied" ? " ok" : textState === "error" ? " bad" : ""}`}
@@ -169,6 +176,7 @@ function MessageActions({ text, role }: { text: string; role: "user" | "assistan
           </svg>
         )}
       </button>
+      {at !== undefined && role === "user" && <MessageTime at={at} />}
     </div>
   );
 }
@@ -196,7 +204,9 @@ const UserMessage = memo(function UserMessage({ item }: { item: Extract<ChatItem
   return (
     <div className="msg user">
       <div className="bubble">{item.text}</div>
-      {item.text.trim() && <MessageActions text={item.text} role="user" />}
+      {item.text.trim()
+        ? <MessageActions text={item.text} role="user" at={item.at} />
+        : item.at !== undefined && <MessageTime at={item.at} />}
     </div>
   );
 });
@@ -212,7 +222,7 @@ const AssistantMessage = memo(function AssistantMessage({ item }: { item: Extrac
       )}
       {item.text && <Markdown source={item.text} />}
       {!sysNotice && (item.text.trim() || item.thought.trim()) && (
-        <MessageActions text={item.text.trim() ? item.text : item.thought} role="assistant" />
+        <MessageActions text={item.text.trim() ? item.text : item.thought} role="assistant" at={item.at} />
       )}
     </div>
   );

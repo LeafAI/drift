@@ -35,6 +35,8 @@ pub(crate) const HISTORY_INLINE_META_KEY: &str = "cc.leafai/historyInline";
 pub(crate) const HISTORY_AFTER_META_KEY: &str = "cc.leafai/historyAfter";
 pub(crate) const HISTORY_CHECKPOINTS_META_KEY: &str = "cc.leafai/historyCheckpoints";
 pub(crate) const SESSION_CHECKPOINT_METHOD: &str = "_cc.leafai/session/checkpoint";
+/// Carried by each replayed message chunk of a paged history: when the message was recorded.
+pub(crate) const TIMESTAMP_META_KEY: &str = "cc.leafai/timestamp";
 /// The key of the paging details in a `session/load` response's `_meta`.
 pub(crate) const HISTORY_META_KEY: &str = "history";
 
@@ -264,6 +266,7 @@ mod tests {
         let cursor: HistoryCursor = serde_json::from_value(cursor_json()).unwrap();
         let page = HistoryPage {
             messages: vec![aisdk::core::messages::Message::User("hi".into())],
+            times: vec![],
             window: drift_core::HistoryWindow {
                 start: 4,
                 end: 5,
@@ -281,6 +284,7 @@ mod tests {
 
         let empty = HistoryPage {
             messages: vec![],
+            times: vec![],
             window: drift_core::HistoryWindow { start: 0, end: 0, has_more: false, cursor: None },
             end: None,
             total: 0,
