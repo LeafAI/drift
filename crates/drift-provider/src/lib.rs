@@ -371,6 +371,10 @@ pub struct GenerateResponse {
     pub tool_results: Vec<ToolResult>,
     /// Whether the LLM has finished (no more tool calls expected).
     pub is_finished: bool,
+    /// The provider reported that `text` was cut off at the output token
+    /// limit. Only the Anthropic clients report it.
+    #[serde(default)]
+    pub truncated: bool,
     /// Reasoning content from thinking models (DeepSeek R1, OpenAI o1).
     /// Must be echoed back in subsequent requests.
     pub reasoning_content: Option<String>,
@@ -2617,6 +2621,7 @@ impl DriftProvider {
             tool_calls,
             tool_results,
             is_finished,
+            truncated: false,
             reasoning_content,
             usage,
             model_used: None,
@@ -2791,6 +2796,7 @@ impl DriftProvider {
             tool_results,
             // No remaining tool calls => the turn is complete.
             is_finished: true,
+            truncated: false,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage: None,
             model_used: None,

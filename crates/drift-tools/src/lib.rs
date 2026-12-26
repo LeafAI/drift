@@ -320,6 +320,7 @@ pub mod hooks_config;
 pub mod hooks_engine;
 pub mod mcp_client;
 pub mod mcp_config;
+mod path_hint;
 pub mod permission_prompt;
 pub mod plugin_content;
 pub mod plugins_config;
@@ -501,13 +502,16 @@ impl ToolRegistry {
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         // With reporting off the tool runs exactly as it always did: nothing is
         // read before a write, so the feature costs nothing when unused.
+        let hinted = |e| self.with_path_hint(name, input, check_set, ctx, e);
         if !self.changes.is_enabled() {
-            let value =
-                tool.execute_with_progress(input, self.permissions.as_ref(), ctx, progress)?;
+            let value = tool
+                .execute_with_progress(input, self.permissions.as_ref(), ctx, progress)
+                .map_err(hinted)?;
             return Ok((value, None));
         }
-        let (value, change) =
-            tool.execute_reporting_change(input, self.permissions.as_ref(), ctx, progress)?;
+        let (value, change) = tool
+            .execute_reporting_change(input, self.permissions.as_ref(), ctx, progress)
+            .map_err(hinted)?;
         // Recorded here, in the one place every execution path runs a tool, so
         // the callers (aisdk's inline pass, the hooks path, the ask path) need
         // no knowledge of it. Held for whoever announces the call's completion.
@@ -515,6 +519,43 @@ impl ToolRegistry {
             self.changes.record(&ctx.session_id.0, name, input, report.clone());
         }
         Ok((value, change))
+    }
+
+    /// Says what to try next when a file tool failed because of the path it was
+    /// given (see [`path_hint`]). Suggestions are limited to files the same
+    /// policy would let the caller read.
+    fn with_path_hint(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        check_set: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        error: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        const TOOLS: &[&str] =
+            &["file_read", "file_search", "file_edit", "file_info", "media_read"];
+        let (Some(ToolError::ExecutionError(message)), Some(path)) =
+            (error.downcast_ref::<ToolError>(), input["path"].as_str())
+        else {
+            return error;
+        };
+        if !TOOLS.contains(&name) {
+            return error;
+        }
+        let policy = check_set.or(self.permissions.as_ref());
+        let readable = |found: &std::path::Path| {
+            let perm = Permission::FsRead(normalize_path_lexically(&found.to_string_lossy()));
+            policy.is_none_or(|p| {
+                p.check(&perm).is_ok()
+                    && canonicalize_fs_permission(&perm)
+                        .filter(|_| self.canonicalize_paths)
+                        .is_none_or(|resolved| p.check(&resolved).is_ok())
+            })
+        };
+        match path_hint::hint(&resolve_path(ctx, path), &ctx.cwd, readable) {
+            Some(hint) => Box::new(ToolError::ExecutionError(format!("{message}.{hint}"))),
+            None => error,
+        }
     }
 
     /// The file changes this registry's tools have made and not yet had
@@ -2100,6 +2141,41 @@ mod tests {
             &SessionContext::test(),
         );
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod path_hint_tests {
+    use super::*;
+
+    /// Every execution path goes through the registry, so the hint is tested there.
+    #[test]
+    fn a_failed_read_says_where_the_file_is_but_never_names_an_unreadable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("open")).unwrap();
+        std::fs::create_dir_all(dir.path().join("closed")).unwrap();
+        std::fs::write(dir.path().join("open/a.rs"), "x").unwrap();
+        std::fs::write(dir.path().join("closed/a.rs"), "x").unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register("file_read", FileReadTool);
+        let mut ctx = SessionContext::test();
+        ctx.cwd = dir.path().to_path_buf();
+        let mut policy = PermissionSet::new();
+        policy.allow("fs:read:*");
+        let closed = normalize_path_lexically(&dir.path().join("closed").to_string_lossy());
+        policy.deny(format!("fs:read:{closed}*"));
+        let read = |path: &str| {
+            let input = serde_json::json!({"path": path, "start_line": 1, "end_line": 1});
+            registry
+                .execute_checked_with("file_read", &input, Some(&policy), &ctx)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let guessed = read(dir.path().join("a.rs").to_str().unwrap());
+        assert!(guessed.contains("file not found") && guessed.contains("open/a.rs"), "{guessed}");
+        assert!(!guessed.contains("closed/a.rs"), "{guessed}");
+        assert!(read("open").contains("directory_list"));
     }
 }
 

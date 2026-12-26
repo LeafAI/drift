@@ -54,7 +54,7 @@ Do NOT use it for a single call, for two or three calls you can issue together d
 Converting a tool to a call: take the tool's name and its parameters from its schema in your tool list, and write `await tools.NAME({ param: value, ... })`: ONE object argument with the parameters as keys, exactly the JSON you would pass if you called the tool directly. The call returns that tool's result as an object (or a string), the same JSON a direct call returns. A failed call throws; catch it with try/catch or let it end the script. MCP tools keep their `server__tool` name: `tools.server__tool({...})`.
 
 Results of the tools scripts chain most (field names are exact):
-- file_glob -> { matches: string[], count }
+- file_glob -> { matches: string[] (files only), directories?: string[], count }
 - file_grep -> { files: [{ file, matches: [{ line_number, content }], count }], total_files, total_matches }
 - file_read (start_line and end_line are required) -> { content, path, total_lines, start_line, end_line }
 - directory_list -> { files: string[], directories: string[] }

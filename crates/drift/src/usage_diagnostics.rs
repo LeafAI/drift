@@ -120,6 +120,7 @@ mod tests {
             tool_calls: vec![],
             tool_results: vec![],
             is_finished: true,
+            truncated: false,
             usage,
             model_used: None,
         }

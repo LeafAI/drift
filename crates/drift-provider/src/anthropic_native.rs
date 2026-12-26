@@ -694,6 +694,7 @@ impl AnthropicNativeClient {
             tool_calls,
             tool_results: Vec::new(),
             is_finished,
+            truncated: response.stop_reason.as_deref() == Some("max_tokens"),
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
             model_used: None, // set by caller (generate_text / generate_text_with_tools_streaming)
@@ -957,6 +958,7 @@ impl AnthropicNativeClient {
             tool_calls,
             tool_results: Vec::new(),
             is_finished: true,
+            truncated: stop_reason.as_deref() == Some("max_tokens"),
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
             model_used: None, // set by caller
@@ -2699,6 +2701,7 @@ event: message_stop\ndata: {}\n\n";
             .await
             .expect("truncated response with text must stay Ok");
         assert_eq!(out.text, "partial answer");
+        assert!(out.truncated);
     }
 
     #[test]

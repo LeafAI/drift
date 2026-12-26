@@ -1047,7 +1047,8 @@ fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messag
 /// process cwd would describe whichever directory the server happened to
 /// start in. See [`session_project_layout`].
 pub(crate) fn project_layout(dir: &std::path::Path) -> String {
-    let mut lines = vec!["<project_layout>".to_string()];
+    let mut lines =
+        vec!["<project_layout>".to_string(), format!("Working directory: {}", dir.display())];
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut dirs: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         dirs.sort_by_key(|e| e.file_name());
@@ -1183,6 +1184,11 @@ pub(crate) fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
 }
 
 /// Renders a tool result value as display text for a tool-call content block.
+/// Asks the model to go on after its text was cut off at the output token limit.
+const TRUNCATED_TEXT_NOTICE: &str = "[drift] Your last response was cut off at the output token \
+    limit. Continue from where it stopped: do not repeat what you already wrote, think briefly, \
+    and if work remains, do it now in small steps.";
+
 /// Tells the model its last response was discarded at the output token limit.
 fn output_limit_notice(detail: &str) -> String {
     format!(
@@ -6337,7 +6343,9 @@ impl AcpServer {
             // backoff counter.
             let response = match result {
                 Ok(resp) => {
-                    consecutive_output_limits = 0;
+                    if !resp.truncated {
+                        consecutive_output_limits = 0;
+                    }
                     consecutive_rate_limits = 0;
                     consecutive_transients = 0;
                     resp
@@ -6444,6 +6452,18 @@ impl AcpServer {
                         session_id.0,
                         e
                     );
+                }
+
+                // The text stops at the output limit, not where the model meant
+                // to stop: let it go on, within the same bound as a response
+                // that had to be discarded.
+                if response.truncated && consecutive_output_limits < MAX_OUTPUT_LIMIT_RETRIES {
+                    consecutive_output_limits += 1;
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(TRUNCATED_TEXT_NOTICE.into()))
+                        .await?;
+                    continue;
                 }
 
                 // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
@@ -11613,6 +11633,7 @@ pub(crate) mod tests_support {
                     tool_calls: vec![],
                     tool_results: vec![],
                     is_finished: true,
+                    truncated: false,
                     reasoning_content: None,
                     usage: None,
                     model_used: None,
@@ -12040,6 +12061,35 @@ mod tests {
         let (out, notices, usage_updates) = run(vec![cut(), cut(), cut()]).await;
         assert!(out.expect_err("gives up").to_string().contains("max_tokens"));
         assert_eq!((notices, usage_updates), (2, 3));
+    }
+
+    /// Text cut off at the output limit is not the end of the turn.
+    #[tokio::test]
+    async fn text_cut_off_at_the_output_limit_is_continued_a_bounded_number_of_times() {
+        let cut = |t: &str| Ok(GenerateResponse { truncated: true, ..text_only_response(t) });
+        let run = |results: Vec<DriftProviderResult<GenerateResponse>>| async move {
+            let provider = QueueProvider { results: std::sync::Mutex::new(results.into()) };
+            let state = make_state_with_parts(
+                Arc::new(Mutex::new(provider)),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpClientManager::new()),
+            );
+            let sid = session_with_user_message(&state, "cut").await;
+            let out =
+                AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None).await;
+            (out.unwrap(), state.session_manager.get_messages(&sid).await.unwrap())
+        };
+
+        let (out, msgs) = run(vec![cut("The spec is"), Ok(text_only_response("clear."))]).await;
+        assert_eq!(out, "clear.");
+        assert!(
+            matches!(&msgs[1..3], [Message::Assistant(_), Message::User(u)] if u.content.to_string().contains("cut off")),
+            "the partial text stays in the history, followed by the notice"
+        );
+
+        // Always truncated: stop after two continuations and keep the last text.
+        let (out, _) = run(vec![cut("a"), cut("b"), cut("c")]).await;
+        assert_eq!(out, "c");
     }
 
     /// Three identical failing edits in a row: the third tool result carries
@@ -14176,6 +14226,7 @@ mod tests {
         // rather than failing, so prompt construction never errors.
         let unknown = session_project_layout(&state, &DriftSessionId("nope".into())).await;
         assert!(unknown.starts_with("<project_layout>") && unknown.ends_with("</project_layout>"));
+        assert!(la.contains(&format!("Working directory: {}", a.path().display())), "{la}");
     }
 
     #[tokio::test]
@@ -20643,6 +20694,7 @@ steps:
                 id: Some("c1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -20728,6 +20780,7 @@ steps:
                 id: Some("u1".into()),
             }],
             is_finished: false,
+            truncated: false,
             usage: Some(TokenUsage {
                 input_tokens: 100,
                 output_tokens: 20,
@@ -20989,6 +21042,7 @@ steps:
                 id: Some("call-1".into()),
             }],
             is_finished: false,
+            truncated: false,
             usage: None,
             reasoning_content: None,
             model_used: None,
@@ -25830,6 +25884,7 @@ steps:
             }],
             tool_results: Vec::new(),
             is_finished: false,
+            truncated: false,
             usage: None,
             reasoning_content: None,
             model_used: None,
@@ -25935,6 +25990,7 @@ steps:
                 id: Some("mcp-1".into()),
             }],
             is_finished: false,
+            truncated: false,
             usage: None,
             reasoning_content: None,
             model_used: None,
@@ -26048,6 +26104,7 @@ steps:
             }],
             tool_results: Vec::new(),
             is_finished: false,
+            truncated: false,
             usage: None,
             reasoning_content: None,
             model_used: None,
@@ -26208,6 +26265,7 @@ steps:
                 id: Some("p1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -26784,6 +26842,7 @@ steps:
                 id: Some("p1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -26883,6 +26942,7 @@ steps:
                 id: Some("p1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -27174,6 +27234,7 @@ steps:
                 id: Some("p1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -27195,6 +27256,7 @@ steps:
                 id: Some("p2".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,
@@ -27385,6 +27447,7 @@ steps:
                 id: Some("c1".into()),
             }],
             is_finished: false,
+            truncated: false,
             reasoning_content: None,
             usage: None,
             model_used: None,

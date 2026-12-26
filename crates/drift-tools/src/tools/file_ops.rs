@@ -29,7 +29,8 @@ impl Tool for FileGlobTool {
     }
 
     fn description(&self) -> &str {
-        "Searches for files matching a glob pattern (e.g., '**/*.rs')."
+        "Searches for files matching a glob pattern (e.g., '**/*.rs'). `matches` holds files only; \
+         directories that matched are listed in `directories`."
     }
 
     fn required_permissions(
@@ -114,17 +115,21 @@ impl Tool for FileGlobTool {
             ToolError::ExecutionError(format!("invalid glob pattern '{}': {}", pattern, e))
         })?;
 
+        // Kept apart: callers read `matches` as files, and reading a directory fails.
         let mut matches = Vec::new();
+        let mut directories = Vec::new();
         for entry in entries {
             match entry {
                 Ok(path) => {
                     if path_denied(permissions, &path) {
                         continue;
                     }
-                    if let Ok(rel_path) = path.strip_prefix(&base_path) {
-                        matches.push(rel_path.display().to_string());
+                    let shown =
+                        path.strip_prefix(&base_path).unwrap_or(&path).display().to_string();
+                    if path.is_dir() {
+                        directories.push(shown);
                     } else {
-                        matches.push(path.display().to_string());
+                        matches.push(shown);
                     }
                 }
                 Err(e) => {
@@ -137,13 +142,18 @@ impl Tool for FileGlobTool {
         }
 
         matches.sort();
+        directories.sort();
 
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "pattern": pattern,
             "working_dir": base_path.display().to_string(),
             "matches": matches,
             "count": matches.len()
-        }))
+        });
+        if !directories.is_empty() {
+            result["directories"] = serde_json::json!(directories);
+        }
+        Ok(result)
     }
 }
 
@@ -938,6 +948,21 @@ mod tests {
             session_manager: None,
             path_override: None,
         }
+    }
+
+    #[test]
+    fn test_file_glob_matches_are_files_and_directories_are_listed_apart() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "x").unwrap();
+        let ctx = ctx_with_cwd(dir.path());
+        let out = FileGlobTool.execute(&serde_json::json!({"pattern": "**/*"}), &ctx).unwrap();
+        assert_eq!(out["matches"], serde_json::json!(["src/a.rs"]));
+        assert_eq!(out["directories"], serde_json::json!(["src"]));
+        assert_eq!(out["count"], 1);
+
+        let out = FileGlobTool.execute(&serde_json::json!({"pattern": "**/*.rs"}), &ctx).unwrap();
+        assert!(out.get("directories").is_none(), "{out}");
     }
 
     #[test]

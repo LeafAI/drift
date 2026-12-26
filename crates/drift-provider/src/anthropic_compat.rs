@@ -510,6 +510,7 @@ impl AnthropicCompatClient {
             tool_calls,
             tool_results: Vec::new(), // compat client does not execute tools
             is_finished: true,
+            truncated: stop_reason.as_deref() == Some("max_tokens"),
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
             model_used: None,
@@ -857,6 +858,7 @@ impl AnthropicCompatClient {
         Ok(GenerateResponse {
             text,
             tool_calls,
+            truncated: response.stop_reason.as_deref() == Some("max_tokens"),
             is_finished: response
                 .stop_reason
                 .as_deref()
@@ -1589,6 +1591,7 @@ event: message_stop\ndata: {}\n\n";
             .await
             .expect("truncated response with text must stay Ok");
         assert_eq!(out.text, "partial answer");
+        assert!(out.truncated);
     }
 
     #[tokio::test]
