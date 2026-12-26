@@ -1,15 +1,14 @@
 """Harbor agent adapter for benchmarking `drift` via `drift acp` (terminal-bench and friends).
 
-Usage (from `evals/`):
-
-    harbor run --agent-import-path harbor_drift_agent:DriftAgent --dataset terminal-bench@2.0 ...
-
-The Linux binaries must exist first: `bin/drift-x86_64` / `bin/drift-aarch64`
-(see `build_linux_drift.sh`). The runner script is uploaded alongside them.
+Run from `evals/` (see README.md). Needs `bin/drift-<arch>` from
+`build_linux_drift.sh` and `bin/python-<arch>/` from `fetch_linux_python.sh`:
+task images do not all ship Python, and installing it per task is slow and
+would change the environment being tested.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 from pathlib import Path
@@ -19,59 +18,74 @@ from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
+from eval_config import minimal_config
+
 EVALS_DIR = Path(__file__).resolve().parent
 ACP_RUNNER_SCRIPT = EVALS_DIR / "drift_acp_runner.py"
 
-_PASSTHROUGH_ENV_VARS = (
-    "DRIFT_PROVIDER",
-    "DRIFT_MODEL",
-    "DRIFT_AGENT",
-    "DRIFT_BASE_URL",
-    "DRIFT_API_KEY",
-    "DRIFT_TURN_TIMEOUT",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-)
+REMOTE_ROOT = "/installed-agent"
+REMOTE_HOME = f"{REMOTE_ROOT}/home"
+REMOTE_LOGS = "/logs/agent"
+METRICS_FILE = "drift-metrics.json"
+
+_PASSTHROUGH_ENV_VARS = ("DRIFT_PROVIDER", "DRIFT_MODEL", "DRIFT_AGENT", "DRIFT_TURN_TIMEOUT")
 
 
 class DriftAgent(BaseInstalledAgent):
     """Runs the `drift` CLI agent inside Harbor task containers via ACP stdio."""
 
     @staticmethod
+    @override
     def name() -> str:
         return "drift"
 
-    def version(self) -> str:
-        return "0.1.0"
-
     @override
     async def install(self, environment: BaseEnvironment) -> None:
-        arch = (await environment.exec_as_root("uname -m")).stdout.strip()
-        suffix = "x86_64" if arch in ("x86_64", "amd64") else "aarch64"
+        arch = (await self.exec_as_root(environment, "uname -m")).stdout.strip()
+        suffix = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
         drift_bin = EVALS_DIR / "bin" / f"drift-{suffix}"
-        if not drift_bin.exists():
-            raise FileNotFoundError(
-                f"Linux drift binary not found at {drift_bin}. Run evals/build_linux_drift.sh first."
-            )
-        await environment.upload_file(drift_bin, Path("/usr/local/bin/drift"))
-        await environment.upload_file(ACP_RUNNER_SCRIPT, Path("/usr/local/bin/drift-acp-runner"))
-        await environment.exec_as_root("mkdir -p /root/.drift")
-        local_cfg = Path.home() / ".drift" / "config.yaml"
-        if local_cfg.exists():
-            await environment.upload_file(local_cfg, Path("/root/.drift/config.yaml"))
-        proxy = os.environ.get("DRIFT_CONTAINER_PROXY")
-        if proxy:
-            await environment.exec_as_root(f"printf 'proxy = %s\\n' {shlex.quote(proxy)} > /root/.curlrc")
-        await environment.exec_as_root("chmod +x /usr/local/bin/drift /usr/local/bin/drift-acp-runner")
+        python_dir = EVALS_DIR / "bin" / f"python-{suffix}"
+        for path, script in ((drift_bin, "build_linux_drift.sh"), (python_dir, "fetch_linux_python.sh")):
+            if not path.exists():
+                raise FileNotFoundError(f"{path} not found. Run evals/{script} first.")
+        await environment.upload_file(drift_bin, f"{REMOTE_ROOT}/drift")
+        await environment.upload_file(ACP_RUNNER_SCRIPT, f"{REMOTE_ROOT}/drift_acp_runner.py")
+        await environment.upload_dir(python_dir, f"{REMOTE_ROOT}/python")
+        await self.exec_as_root(environment, f"chmod +x {REMOTE_ROOT}/drift {REMOTE_ROOT}/python/bin/python3*")
+
+    @override
+    async def configure(self, environment: BaseEnvironment) -> None:
+        await self.exec_as_root(environment, f"mkdir -p {REMOTE_HOME}/.drift && chmod -R 777 {REMOTE_HOME}")
+        await self._upload_config_text(
+            environment,
+            content=minimal_config(keep_profiles=False),
+            remote_path=f"{REMOTE_HOME}/.drift/config.yaml",
+            filename="config.yaml",
+        )
 
     @override
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         env = {k: v for k in _PASSTHROUGH_ENV_VARS if (v := os.environ.get(k))}
         cmd = (
-            "python3 /usr/local/bin/drift-acp-runner --drift-bin /usr/local/bin/drift "
-            "--events-out /installed-agent/drift-events.jsonl --metrics-out /installed-agent/drift-metrics.json "
-            f"{shlex.quote(instruction)}"
+            f"{REMOTE_ROOT}/python/bin/python3 {REMOTE_ROOT}/drift_acp_runner.py "
+            f"--drift-bin {REMOTE_ROOT}/drift --agent-home {REMOTE_HOME} "
+            f"--events-out {REMOTE_LOGS}/drift-events.jsonl --metrics-out {REMOTE_LOGS}/{METRICS_FILE} "
+            f"{shlex.quote(self.render_instruction(instruction))} "
+            f"2> >(tee {REMOTE_LOGS}/drift-stderr.log >&2)"
         )
-        result = await environment.exec_as_agent(cmd, env=env)
-        context.metadata = {**(context.metadata or {}), "drift_exit_code": result.return_code}
+        try:
+            await self.exec_as_agent(environment, f"bash -c {shlex.quote(cmd)}", env=env)
+        finally:
+            # The verifier and any uploaded artifacts must not see the credential.
+            await self.exec_as_root(environment, f"rm -f {REMOTE_HOME}/.drift/config.yaml")
+
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        path = self.logs_dir / METRICS_FILE
+        if not path.exists():
+            return
+        m = json.loads(path.read_text(encoding="utf-8"))
+        context.n_input_tokens = m["input_tokens"] + m["cache_read_tokens"] + m["cache_new_tokens"]
+        context.n_cache_tokens = m["cache_read_tokens"]
+        context.n_output_tokens = m["output_tokens"]
+        context.metadata = {**(context.metadata or {}), "drift_metrics": m}
