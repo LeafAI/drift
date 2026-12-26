@@ -281,26 +281,23 @@ async fn apply_provider_set(
     Ok((effective_type, effective_model))
 }
 
-/// Handles one raw JSON-RPC dispatch for the `_cc.leafai/provider/set` extension
-/// method. Returns `true` when the dispatch was a `_cc.leafai/provider/set` request
-/// (handled, response sent); `false` for anything else (caller falls back
-/// to its default behavior). Notifications and responses are never
-/// consumed here.
-pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> bool {
+/// Answers the provider and model requests, and refuses every other one: this
+/// is the last place a request comes to, and one left unanswered keeps its
+/// sender waiting forever. Notifications and responses are not consumed here.
+pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) {
     let Dispatch::Request(request, responder) = message else {
-        return false;
+        return;
     };
     let method = request.method().to_string();
     let result = match method.as_str() {
         PROVIDER_LIST_METHOD => handle_list_providers(state, request).await,
         PROVIDER_SET_METHOD => handle_request(state, request).await,
         SET_MODEL_METHOD => handle_set_model(state, request).await,
-        _ => return false,
+        _ => Err(AcpError::method_not_found().data(method.clone())),
     };
     if let Err(e) = responder.respond_with_result(result) {
         warn!("{method}: failed to send response: {e}");
     }
-    true
 }
 
 /// Parses params and applies the switch, producing the JSON-RPC result.

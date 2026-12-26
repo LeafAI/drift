@@ -45,7 +45,8 @@ every top-level field of its types. So:
 - Extra data on a protocol message goes in `_meta`, under a `cc.leafai/<name>` key, and is
   opt-in: a client that does not send it sees no change.
 - Advertise it in `initialize` (`agentCapabilities._meta`), and let clients check before they
-  use it: a server does not answer a method it does not know.
+  use it. A request for a method the server does not know is answered with `-32601`; servers
+  from before that rule never answer it.
 
 ## Before you say you are done
 
