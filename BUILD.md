@@ -24,6 +24,7 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 | `headless-browser` | Off | Enables `web_fetch`'s `headless: true` mode via `headless_chrome` (launches Chrome/Chromium over CDP to render JS-heavy pages). Can be omitted in sandboxed environments where subprocess browser launching is disallowed. |
 | `web` | Off | Enables `drift-web/embed`, bundling and pre-gzipping the React UI (`crates/drift-web/ui`) into the binary and serving it at `GET /`. Requires `bun` (or `DRIFT_WEB_PREBUILT_DIST`) at build time. |
 | `web-auth` | Off | Enables cookie-session authentication (`web.auth.users` in `config.yaml`, `POST /auth/login`, `POST /auth/logout`, and `drift auth hash-password`). Builds without `web-auth` refuse to start if `web.auth.users` is configured. |
+| `vault` | Off | Adds `drift vault`: the API keys and login secrets of `config.yaml` in `~/.drift/vault.json`, encrypted with X25519 + ML-KEM-768 and a passphrase asked for at every start. Nothing changes until `drift vault init`. Builds without `vault` refuse to start if `config.yaml` refers to the vault. |
 | `multiuser` | Off | Enables the multi-user `drift worker` subcommand (`drift-link` and `drift-confine`). Linux self-confinement (`landlock`, `seccompiler`, `caps`) applies on `target_os = "linux"`. |
 | `zulip` | Off | Enables the Zulip bot bridge (`zulip:` in `config.yaml`) via `drift-zulip`. |
 
@@ -40,7 +41,7 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 
 ## Common Build & Install Commands
 
-Nightly releases on Linux, macOS and Windows (including Debian packages) enable `chat,headless-browser,web,web-auth,zulip` (spelled out in the Makefile and `nightly.yml`, not inherited from defaults). The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
+Nightly releases on Linux, macOS and Windows (including Debian packages) enable `chat,headless-browser,web,web-auth,zulip,vault` (spelled out in the Makefile and `nightly.yml`, not inherited from defaults). The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
 
 Run all commands from the repository root. The workspace `[profile.release]` enables `strip = true`, `lto = true`, and `codegen-units = 1`.
 
@@ -80,7 +81,7 @@ Run all commands from the repository root. The workspace `[profile.release]` ena
 ## Linux and Windows installers
 
 Build from the repository root on Linux. All targets use the release features
-`chat,headless-browser,web,web-auth,zulip` (see `RELEASE_FEATURES` in the Makefile). Outputs go to `target/` or `OUT_DIR`.
+`chat,headless-browser,web,web-auth,zulip,vault` (see `RELEASE_FEATURES` in the Makefile). Outputs go to `target/` or `OUT_DIR`.
 The installers start `drift acp --listen 127.0.0.1:8765 --stream` in the user's
 home directory and restart it after clean exits or crashes. Stop any previous
 listener before installing. Only one session at a time can own port 8765.
@@ -146,7 +147,7 @@ macOS. For rustup users, this target selects stable Rust even in a checkout with
 a nightly directory override. Install it with `rustup toolchain install stable`
 if needed. An explicit `RUSTUP_TOOLCHAIN` still takes precedence.
 
-The package uses the full release feature set (`chat,headless-browser,web,web-auth,zulip,mac`).
+The package uses the full release feature set (`chat,headless-browser,web,web-auth,zulip,vault,mac`).
 The unsigned installer is written to
 `target/drift-<version>-macos-<arch>.pkg`. Run `make pkg-test` as the console
 user to build and test the package with Python 3, a temporary home, and a

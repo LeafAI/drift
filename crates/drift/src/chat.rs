@@ -8,7 +8,6 @@ use crate::chat_prompt::{
     PromptRequest, TerminalPermissionPrompter, TerminalUserPrompter, map_permission_answer,
     map_question_answer,
 };
-use crate::config;
 use crate::shell_escape::parse_shell_escape;
 use crate::{AcpArgs, build_tool_registry, derive_project_name};
 use aisdk::core::messages::Message;
@@ -29,7 +28,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         std::env::set_current_dir(cwd)
             .map_err(|e| format!("Failed to change to --cwd '{}': {}", cwd, e))?;
     }
-    let cfg = config::DriftConfig::load()?;
+    let cfg = crate::vault::load_config(crate::vault::NoTerminal::Fail)?;
     let cwd = std::env::current_dir()?;
     let discovered = crate::agents::discover_agents(&cwd, dirs::home_dir().as_deref());
     let active_agent = crate::agents::resolve_active_agent(

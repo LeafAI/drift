@@ -1022,8 +1022,13 @@ impl DriftConfig {
         }
         let contents = std::fs::read_to_string(path)
             .map_err(|source| ConfigError::Read { path: path.to_path_buf(), source })?;
-        let cfg: Self = serde_yaml::from_str(&contents)
-            .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })?;
+        let parse_error = |source| ConfigError::Parse { path: path.to_path_buf(), source };
+        let mut cfg: Self = serde_yaml::from_str(&contents).map_err(parse_error)?;
+        let resolved = crate::vault::resolve(&contents)
+            .map_err(|message| ConfigError::Validation { path: path.to_path_buf(), message })?;
+        if let Some(resolved) = resolved {
+            cfg = serde_yaml::from_value(resolved).map_err(parse_error)?;
+        }
         if let Some(ref p) = cfg.path {
             p.validate()
                 .map_err(|message| ConfigError::Validation { path: path.to_path_buf(), message })?;
@@ -1487,7 +1492,7 @@ impl DriftConfig {
     }
 }
 
-fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(CONFIG_DIR).join(CONFIG_FILE)
 }

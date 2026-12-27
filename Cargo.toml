@@ -30,3 +30,9 @@ rustyline = { version = "15" }
 url = { version = "2" }
 scraper = { version = "0.27" }
 htmd = { version = "0.5" }
+
+# Deriving a vault key takes many seconds unoptimized, which would make tests time out.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

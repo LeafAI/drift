@@ -30,10 +30,10 @@ jobs:
       # `default` is lean, so the optional stacks the release binaries ship are
       # built and tested explicitly (the feature-gated e2e tests only exist here).
       - name: Test release feature set
-        run: cargo test -p drift --features chat,headless-browser,web,web-auth,zulip
+        run: cargo test -p drift --features chat,headless-browser,web,web-auth,zulip,vault
 
       - name: Clippy release feature set
-        run: cargo clippy -p drift --features chat,headless-browser,web,web-auth,zulip -- -D warnings
+        run: cargo clippy -p drift --features chat,headless-browser,web,web-auth,zulip,vault -- -D warnings
 
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings

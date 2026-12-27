@@ -56,6 +56,7 @@ pub(crate) mod supervisor;
 pub mod tool_diff;
 mod usage;
 mod usage_diagnostics;
+mod vault;
 #[cfg(feature = "web")]
 pub mod web_workspace;
 #[cfg(feature = "multiuser")]
@@ -141,6 +142,10 @@ enum Commands {
 
     /// Manage authentication credentials (e.g. ChatGPT subscription login)
     Auth(AuthArgs),
+
+    /// Keep drift's own API keys encrypted behind a passphrase
+    #[cfg(feature = "vault")]
+    Vault(vault::VaultArgs),
 
     /// Query account-level usage limits for a configured provider
     Usage(usage::UsageArgs),
@@ -615,6 +620,8 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Run(args)) => run::run_script(args).await,
         Some(Commands::Session(args)) => run_session(args).await,
         Some(Commands::Auth(args)) => run_auth(args).await,
+        #[cfg(feature = "vault")]
+        Some(Commands::Vault(args)) => vault::run(args),
         Some(Commands::Usage(args)) => usage::run(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
@@ -961,7 +968,11 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     then resume it in ACP mode with `--session <id>`."
             .into());
     }
-    let cfg = config::DriftConfig::load()?;
+    let cfg = vault::load_config(if args.listen.is_some() {
+        vault::NoTerminal::Wait
+    } else {
+        vault::NoTerminal::WaitForClient
+    })?;
     let server = build_acp_server(&args, &cfg, serves_web_ui(args.listen)).await?;
 
     // Background commands and scripts die with the process: when the server ends, however it ends
@@ -1324,7 +1335,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
 
-        let cfg = config::DriftConfig::load()?;
+        let cfg = vault::load_config(vault::NoTerminal::Fail)?;
         let provider_name = cfg.resolve_provider(args.provider.as_deref());
         let provider_type = cfg
             .providers
