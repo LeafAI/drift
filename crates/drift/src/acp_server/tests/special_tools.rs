@@ -1,0 +1,286 @@
+use super::*;
+
+// ========================================================================
+// ask_user special-tool tests
+// ========================================================================
+
+/// A [`drift_tools::UserPrompter`] that always answers with a fixed
+/// [`drift_tools::UserAnswer`], for exercising `ask_user`'s result
+/// shape without a live ACP/terminal round-trip.
+struct FixedUserPrompter(drift_tools::UserAnswer);
+
+#[async_trait]
+impl drift_tools::UserPrompter for FixedUserPrompter {
+    async fn ask_question(
+        &self,
+        _question: &str,
+        _options: &[String],
+    ) -> Option<drift_tools::UserAnswer> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn ask_user_special_tool_includes_extra_free_text_when_present() {
+    let tc = drift_provider::ToolCall {
+        id: Some("call-1".into()),
+        name: drift_tools::ASK_USER_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({
+            "question": "Which model?",
+            "options": ["Fast", "Accurate"]
+        }),
+    };
+    let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+        Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+    let session_manager = make_session_manager();
+    let session = session_manager.create_session("t".to_string()).await;
+    let state = ServerState {
+        provider_config: None,
+        provider,
+        tool_registry: Arc::new(ToolRegistry::new()),
+        mcp_client_manager: Arc::new(McpClientManager::new()),
+        session_manager: session_manager.clone(),
+        acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+        workflow_definition: None,
+        preload_session_id: None,
+        stream: false,
+        compaction: CompactionConfig::default(),
+        context_window: 0,
+        cancellations: Default::default(),
+        connections: Default::default(),
+        turn_timeout: None,
+        model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+        api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+        permissions: Default::default(),
+        system_prompt: String::new(),
+        memory: MemoryBinding::empty(),
+        tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        hooks: Default::default(),
+        requires_reasoning_content_field: false,
+        max_generations_per_turn: None,
+        default_tool_timeout: Duration::from_secs(30),
+        client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+        client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+        active_wakeups: Default::default(),
+        resolved_path: None,
+        provider_overrides: Default::default(),
+        config: std::sync::Arc::new(crate::config::DriftConfig::default()),
+    };
+
+    let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+        Some(Arc::new(FixedUserPrompter(drift_tools::UserAnswer {
+            label: "Accurate".to_string(),
+            extra: Some("but keep it under 500ms".to_string()),
+        })));
+
+    let result = AcpServer::execute_special_tool(
+        &state,
+        &session.id,
+        &user_prompter,
+        &None,
+        None,
+        None,
+        &tc,
+    )
+    .await;
+
+    assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
+    assert_eq!(result.content["answer"], "Accurate");
+    assert_eq!(result.content["extra"], "but keep it under 500ms");
+}
+
+#[tokio::test]
+async fn ask_user_special_tool_extra_is_null_when_absent() {
+    let tc = drift_provider::ToolCall {
+        id: Some("call-1".into()),
+        name: drift_tools::ASK_USER_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({
+            "question": "Which model?",
+            "options": ["Fast", "Accurate"]
+        }),
+    };
+    let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+        Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+    let session_manager = make_session_manager();
+    let session = session_manager.create_session("t".to_string()).await;
+    let state = ServerState {
+        provider_config: None,
+        provider,
+        tool_registry: Arc::new(ToolRegistry::new()),
+        mcp_client_manager: Arc::new(McpClientManager::new()),
+        session_manager: session_manager.clone(),
+        acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+        workflow_definition: None,
+        preload_session_id: None,
+        stream: false,
+        compaction: CompactionConfig::default(),
+        context_window: 0,
+        cancellations: Default::default(),
+        connections: Default::default(),
+        turn_timeout: None,
+        model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+        api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+        permissions: Default::default(),
+        system_prompt: String::new(),
+        memory: MemoryBinding::empty(),
+        tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        hooks: Default::default(),
+        requires_reasoning_content_field: false,
+        max_generations_per_turn: None,
+        default_tool_timeout: Duration::from_secs(30),
+        client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+        client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+        active_wakeups: Default::default(),
+        resolved_path: None,
+        provider_overrides: Default::default(),
+        config: std::sync::Arc::new(crate::config::DriftConfig::default()),
+    };
+
+    let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+        Some(Arc::new(FixedUserPrompter(drift_tools::UserAnswer {
+            label: "Fast".to_string(),
+            extra: None,
+        })));
+
+    let result = AcpServer::execute_special_tool(
+        &state,
+        &session.id,
+        &user_prompter,
+        &None,
+        None,
+        None,
+        &tc,
+    )
+    .await;
+
+    assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
+    assert_eq!(result.content["answer"], "Fast");
+    assert!(result.content["extra"].is_null());
+}
+
+#[tokio::test]
+async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, source) = make_state_with_persisted_session(dir.path()).await;
+    let target = state.session_manager.create_session("Target".into()).await;
+    let foreign = state.session_manager.create_session("Foreign".into()).await;
+    assert_ne!(source.id, target.id);
+    let alice = ConnectionEpoch::new(ConnectionMeta::new(Some("alice".into())));
+    let bob = ConnectionEpoch::new(ConnectionMeta::new(Some("bob".into())));
+    state.connections.claim(&source.id.0, &alice);
+    state.connections.claim(&target.id.0, &alice);
+    state.connections.claim(&foreign.id.0, &bob);
+    state.provider = Arc::new(Mutex::new(MockProvider::new(vec![
+        GenerateResponse {
+            text: "LOCAL_NOTIFY_REPLY".into(),
+            is_finished: true,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "LOCAL_SYNC_REPLY".into(),
+            is_finished: true,
+            ..Default::default()
+        },
+    ])));
+    let list = ToolCall {
+        id: Some("list".into()),
+        name: "session_list".into(),
+        arguments: serde_json::json!({}),
+    };
+    let list =
+        AcpServer::execute_special_tool(&state, &source.id, &None, &None, None, None, &list).await;
+    assert!(!list.is_error);
+    assert_eq!(list.content["sessions"].as_array().unwrap().len(), 2);
+    assert!(!list.content.to_string().contains(&foreign.id.0));
+    let call = |id: &str, text: &str, notify: bool| ToolCall {
+        id: Some("message".into()),
+        name: "prompt".into(),
+        arguments: serde_json::json!({"session_id":id,"prompt":text,"notify":notify}),
+    };
+    let refused = AcpServer::execute_special_tool(
+        &state,
+        &source.id,
+        &None,
+        &None,
+        None,
+        None,
+        &call(&foreign.id.0, "forbidden", true),
+    )
+    .await;
+    assert!(refused.is_error);
+    let self_call = AcpServer::execute_special_tool(
+        &state,
+        &source.id,
+        &None,
+        &None,
+        None,
+        None,
+        &call(&source.id.0, "self", false),
+    )
+    .await;
+    assert!(self_call.is_error);
+    let lock = state.session_manager.turn_guard(&target.id).await;
+    let guard = lock.lock().await;
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(1),
+        AcpServer::execute_special_tool(
+            &state,
+            &source.id,
+            &None,
+            &None,
+            None,
+            None,
+            &call(&target.id.0, "test notification", true),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!accepted.is_error, "{:?}", accepted.content);
+    assert_eq!(accepted.content["status"], "accepted");
+    assert_eq!(state.connections.prompts.len(&target.id.0), 1);
+    assert!(
+        !format!("{:?}", state.session_manager.get_session(&target.id).await.unwrap().messages)
+            .contains("test notification")
+    );
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let data = state.session_manager.get_session(&target.id).await.unwrap();
+            if format!("{:?}", data.messages).contains("LOCAL_NOTIFY_REPLY") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        AcpServer::execute_special_tool(
+            &state,
+            &source.id,
+            &None,
+            &None,
+            None,
+            None,
+            &call(&target.id.0, "test synchronous", false),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(result.content["text"], "LOCAL_SYNC_REPLY");
+    assert_eq!(result.content["status"], "completed");
+    let _depth = crate::agent_conn::BrotherDepthGuard::enter(&source.id.0, 1);
+    let blocked = AcpServer::execute_special_tool(
+        &state,
+        &source.id,
+        &None,
+        &None,
+        None,
+        None,
+        &call(&target.id.0, "private target", true),
+    )
+    .await;
+    assert!(blocked.is_error);
+}
