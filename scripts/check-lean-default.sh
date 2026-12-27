@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Dependency-isolation guard: the default `drift` build and `drift-core` must stay
-# free of the optional web / auth / Zulip / headless-browser stacks.
+# free of the optional web / auth / Zulip / headless-browser / vault stacks.
 #
 # Usage: scripts/check-lean-default.sh [max_default_crates]
 #   max_default_crates  optional ceiling on unique crates in the default build
@@ -9,7 +9,7 @@ set -euo pipefail
 
 MAX_CRATES="${1:-360}"
 # Crates that must only enter a build through an opt-in feature.
-FORBIDDEN='^(turso|turso_[a-z_]+|argon2|headless_chrome|rpassword|drift-web|drift-web-auth|drift-zulip|drift-link|drift-confine|drift-mac)$'
+FORBIDDEN='^(turso|turso_[a-z_]+|argon2|headless_chrome|rpassword|drift-web|drift-web-auth|drift-zulip|drift-link|drift-confine|drift-mac|drift-vault|x-wing|ml-kem)$'
 
 crates() { cargo tree -e normal --prefix none "$@" | awk '{print $1}' | sort -u; }
 

@@ -30,10 +30,10 @@ jobs:
       # `default` is lean, so the optional stacks the release binaries ship are
       # built and tested explicitly (the feature-gated e2e tests only exist here).
       - name: Test release feature set
-        run: cargo test -p drift --features chat,headless-browser,web,web-auth,zulip
+        run: cargo test -p drift --features chat,headless-browser,web,web-auth,zulip,vault
 
       - name: Clippy release feature set
-        run: cargo clippy -p drift --features chat,headless-browser,web,web-auth,zulip -- -D warnings
+        run: cargo clippy -p drift --features chat,headless-browser,web,web-auth,zulip,vault -- -D warnings
 
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
@@ -116,4 +116,4 @@ jobs:
       # Match the features of the nightly Windows binary. Check on
       # every PR, rather than discovering Unix-only calls at release time.
       - name: Check Windows release targets
-        run: cargo check --locked -p drift --release --features web,web-auth --all-targets
+        run: cargo check --locked -p drift --release --features web,web-auth,vault --all-targets

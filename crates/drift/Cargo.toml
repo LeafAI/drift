@@ -133,6 +133,8 @@ drift-confine = { path = "../drift-confine", optional = true }
 drift-mac = { path = "../drift-mac", optional = true }
 # No-echo password prompt for `drift auth hash-password` (web-auth only).
 rpassword = { version = "7", optional = true }
+# `drift vault` and `vault:` references in config.yaml (feature `vault`).
+drift-vault = { path = "../drift-vault", optional = true }
 
 # Native console echo suppression for interactive peer credentials.
 [target.'cfg(windows)'.dependencies]
@@ -170,6 +172,10 @@ multiuser = ["dep:drift-link", "dep:drift-confine"]
 mac = ["dep:drift-mac"]
 # Zulip bot bridge integration (`zulip:` in config.yaml). Off by default; release packages enable it.
 zulip = ["dep:drift-zulip"]
+# `drift vault`: API keys from config.yaml in a passphrase-protected, post-quantum
+# encrypted file. Does nothing until `drift vault init`. Off by default; release packages
+# enable it. A build without it refuses a config that refers to the vault.
+vault = ["dep:drift-vault", "dep:rpassword"]
 
 [dev-dependencies]
 flate2 = "1"

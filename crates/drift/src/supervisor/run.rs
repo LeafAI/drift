@@ -60,8 +60,8 @@ pub(crate) fn require_cert_names(args: &SupervisorArgs) -> Result<Vec<String>, S
 pub(crate) async fn run(args: SupervisorArgs) -> Result<(), SupervisorError> {
     let names = require_cert_names(&args)?;
     let policy = load_policy(&args.policy)?;
-    let cfg =
-        crate::config::DriftConfig::load().map_err(|e| SupervisorError::Config(e.to_string()))?;
+    let cfg = crate::vault::load_config(crate::vault::NoTerminal::Wait)
+        .map_err(|e| SupervisorError::Config(e.to_string()))?;
     let browser = crate::BrowserOptions {
         tls_cert: args.tls_cert.as_ref(),
         tls_key: args.tls_key.as_ref(),

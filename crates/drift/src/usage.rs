@@ -27,7 +27,7 @@ struct Entry {
 }
 
 pub(crate) async fn run(args: UsageArgs) -> Result<(), Box<dyn Error>> {
-    let config = crate::config::DriftConfig::load()?;
+    let config = crate::vault::load_config(crate::vault::NoTerminal::Fail)?;
     let names = if args.all {
         let mut names: Vec<String> = config.providers.keys().cloned().collect();
         names.sort();

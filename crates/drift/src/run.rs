@@ -348,7 +348,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let env = Arc::new(Environment::new());
 
     // B2: AI primitive bindings (acp, mcp, llm, workflow)
-    let cfg = crate::config::DriftConfig::load()?;
+    let cfg = crate::vault::load_config(crate::vault::NoTerminal::Fail)?;
 
     // Apply profiles before building the provider client (env vars must be set
     // before reqwest::ClientBuilder reads them). The provider's own
