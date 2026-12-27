@@ -60,11 +60,13 @@ pub fn wait(vault: &Path, dir: &Path, give_up: impl Fn() -> bool) -> Result<Opti
             }
             Err(e) => return Err(io("cannot listen on")(e)),
         };
+        // Read even when the answer is no: closing a socket with unread data resets it on
+        // Linux, and the sender would lose the reply.
+        let received = receive(&mut stream).map_err(|e| e.to_string());
         let answer = if Instant::now() < not_before {
             Err("too many wrong attempts; wait a minute and try again".to_string())
         } else {
-            receive(&mut stream)
-                .map_err(|e| e.to_string())
+            received
                 .and_then(|passphrase| Vault::unlock(vault, &passphrase).map_err(|e| e.to_string()))
         };
         let reply = answer.as_ref().map_or_else(|e| e.as_bytes(), |_| OK);
@@ -148,12 +150,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = vault(dir.path(), "v").path().to_path_buf();
         let sockets = dir.path().join("s");
+        // The wait ends by itself, so a failed assertion below cannot leave the test hanging.
+        let deadline = Instant::now() + Duration::from_secs(60);
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| wait(&file, &sockets, || false));
+            let waiter = s.spawn(|| wait(&file, &sockets, || Instant::now() > deadline));
             let socket = loop {
                 if let Some((_, path)) = waiting(&sockets).pop() {
                     break path;
                 }
+                assert!(Instant::now() < deadline, "nothing is waiting");
                 std::thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(std::fs::metadata(&sockets).unwrap().permissions().mode() & 0o777, 0o700);
