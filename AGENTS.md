@@ -30,8 +30,8 @@ refuses to start when `web.auth.users` is set.
 
 - New heavy dependency: put it behind an opt-in feature, never in `default`.
   `default = ["chat"]` is the only default feature; keep it that way.
-- Release packaging lists its features explicitly (`Makefile`, `.github/workflows/nightly.yml`:
-  `chat,headless-browser,web,web-auth,zulip`). If you add a feature that releases should
+- Release packaging lists its features explicitly (`Makefile`, `.github/workflows/build-target.yml`:
+  `chat,headless-browser,web,web-auth,zulip,vault`). If you add a feature that releases should
   ship, add it there too.
 - If you gate a function behind a feature, make sure the default build does not warn about
   dead code (CI runs clippy with `-D warnings`).

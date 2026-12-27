@@ -41,7 +41,14 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 
 ## Common Build & Install Commands
 
-Nightly releases on Linux, macOS and Windows (including Debian packages) enable `chat,headless-browser,web,web-auth,zulip,vault` (spelled out in the Makefile and `nightly.yml`, not inherited from defaults). The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
+Nightly releases on Linux, macOS and Windows (including Debian packages) enable `chat,headless-browser,web,web-auth,zulip,vault` (spelled out in the Makefile and `build-target.yml`, not inherited from defaults). The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
+
+To build one platform instead of all of them, run the **Build one target** workflow and pick the target. It uses the same steps as nightly, signs macOS builds with the repository's certificate, and keeps the files as an artifact of the run for 2 days. It publishes nothing:
+
+```bash
+gh workflow run build-target.yml --ref master -f target=aarch64-apple-darwin
+gh run download <run-id> -n drift-release-aarch64-apple-darwin   # .pkg and .tar.gz
+```
 
 Run all commands from the repository root. The workspace `[profile.release]` enables `strip = true`, `lto = true`, and `codegen-units = 1`.
 
@@ -244,6 +251,6 @@ A plain `cargo build -p drift` is the lean CLI/ACP agent. These rules keep it th
 - **Code that needs `ServerState` stays in the `drift` crate but is feature-gated**
   (for example `web_workspace.rs` under `web`).
 - **New heavy dependencies go behind an opt-in feature**, never into `default`.
-  Release packaging lists its features explicitly (`Makefile`, `nightly.yml`).
+  Release packaging lists its features explicitly (`Makefile`, `build-target.yml`).
 - Agent tools such as `web_fetch`, `web_download` and `web_crawl` are not the web UI and
   are independent of the `web` feature.
