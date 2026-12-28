@@ -2263,3 +2263,99 @@ async fn attach_env_is_for_one_session_and_is_never_written_down() {
     }
     assert!(read > 3, "nothing was looked at");
 }
+
+/// Killing the relay ends its session's background work, as killing `drift acp` would; the
+/// session can still be resumed, and one that another client watches is left running.
+#[tokio::test]
+async fn a_session_ends_with_its_attached_client_unless_another_watches_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    write_config(home.path(), &mock.uri());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.path().join(".drift/config.yaml"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"permissions:\n  mode: bypass\n"))
+        .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    // Saves its sessions, unlike the daemon of the other tests.
+    let _daemon = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_ws_server(&addr).await;
+    let cwd = home.path().to_str().unwrap().to_string();
+    let init = json!({"protocolVersion": 1, "clientCapabilities": {}});
+    let reply = |id: i64| move |v: &Value| (v["id"] == json!(id)).then(|| v.clone());
+
+    for watched in [false, true] {
+        let (started, finished) =
+            (home.path().join(format!("s{watched}")), home.path().join(format!("f{watched}")));
+        let command = format!("touch {}; sleep 3; touch {}", started.display(), finished.display());
+        mock.reset().await;
+        let args = json!({"command": command, "background": true}).to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+                "call-1",
+                "shell_exec",
+                &args,
+            )))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body("started")))
+            .mount(&mock)
+            .await;
+
+        let mut relay = spawn_attach(home.path(), &addr, &[]);
+        let mut stdin = relay.stdin.take().unwrap();
+        let mut reader = BufReader::new(relay.stdout.take().unwrap());
+        send_stdio(&mut stdin, 1, "initialize", init.clone()).await;
+        let _: Value = read_until_stdio(&mut reader, reply(1)).await;
+        send_stdio(&mut stdin, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
+        let new: Value = read_until_stdio(&mut reader, reply(2)).await;
+        let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+        let mut watcher = connect_ws(&addr).await;
+        if watched {
+            session_rpc(
+                &mut watcher,
+                1,
+                "session/load",
+                json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+            )
+            .await;
+        }
+        let prompt = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+        send_stdio(&mut stdin, 3, "session/prompt", prompt).await;
+        let _: Value = read_until_stdio(&mut reader, reply(3)).await;
+        for _ in 0..100 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(started.exists(), "watched {watched}: the command never ran");
+        relay.kill().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(finished.exists(), watched, "watched {watched}");
+
+        let resumed = session_rpc(
+            &mut watcher,
+            2,
+            "session/resume",
+            json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+        assert!(resumed["error"].is_null(), "watched {watched}: {resumed}");
+    }
+}

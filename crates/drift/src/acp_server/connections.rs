@@ -43,6 +43,8 @@ pub(crate) struct ConnectionMeta {
     local: AtomicBool,
     /// Tells this connection from every other, for what goes when it does.
     id: u64,
+    /// The sessions that end when this connection does.
+    ending: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Default for ConnectionMeta {
@@ -62,6 +64,7 @@ impl ConnectionMeta {
             revoked: None,
             channel: drift_approval::ChannelId::fresh(),
             local: AtomicBool::new(false),
+            ending: Default::default(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -81,6 +84,14 @@ impl ConnectionMeta {
 
     pub(crate) fn is_local(&self) -> bool {
         self.local.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn end_with_me(&self, session_id: &str) {
+        self.ending.lock().unwrap_or_else(|p| p.into_inner()).insert(session_id.to_string());
+    }
+
+    fn take_ending(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut self.ending.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -503,5 +514,8 @@ impl AcpServer {
     pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
         state.connections.remove_epoch(epoch).await;
         state.session_manager.drop_env_given_by(epoch.id());
+        for session_id in epoch.take_ending() {
+            Self::end_unwatched_session(state, &DriftSessionId(session_id)).await;
+        }
     }
 }

@@ -24,6 +24,8 @@ pub(crate) const DEFAULT_TARGET: &str = "127.0.0.1:8765";
 
 /// Where the variables for a session travel, in the `_meta` of the request that opens it.
 pub(crate) const ENV_META_KEY: &str = "cc.leafai/env";
+/// Marks a session that ends when its connection does, as it would with an agent of its own.
+pub(crate) const END_META_KEY: &str = "cc.leafai/endOnDisconnect";
 
 /// The daemon's `--listen-secret`, when it has one. Not an option: arguments are seen by everyone.
 const SECRET_VAR: &str = "DRIFT_ATTACH_SECRET";
@@ -50,11 +52,8 @@ pub(crate) fn environment(patterns: &[String]) -> Result<BTreeMap<String, String
         .collect())
 }
 
-/// The line with `env` put into a request that opens a session.
-fn with_env<'a>(line: &'a str, env: &BTreeMap<String, String>) -> Cow<'a, str> {
-    if env.is_empty() {
-        return line.into();
-    }
+/// The line, when it is a request that opens a session, marked with [`END_META_KEY`] and given `env`.
+fn marked<'a>(line: &'a str, env: &BTreeMap<String, String>) -> Cow<'a, str> {
     let Ok(mut request) = serde_json::from_str::<Value>(line) else { return line.into() };
     let opens = matches!(
         request["method"].as_str(),
@@ -67,7 +66,10 @@ fn with_env<'a>(line: &'a str, env: &BTreeMap<String, String>) -> Cow<'a, str> {
     if !meta.is_object() {
         *meta = Value::Object(Default::default());
     }
-    meta[ENV_META_KEY] = serde_json::json!(env);
+    meta[END_META_KEY] = true.into();
+    if !env.is_empty() {
+        meta[ENV_META_KEY] = serde_json::json!(env);
+    }
     request.to_string().into()
 }
 
@@ -185,7 +187,7 @@ where
                 if let Some(id) = request_id(text) {
                     unanswered.send_modify(|ids| _ = ids.insert(id));
                 }
-                let text = with_env(text, env);
+                let text = marked(text, env);
                 let text = resume.to_agent(&text).into_owned();
                 sink.send(Message::Text(text.into())).await.map_err(|e| gone(&e.to_string()))?;
             }
@@ -269,15 +271,18 @@ mod tests {
     }
 
     #[test]
-    fn only_requests_that_open_a_session_carry_the_variables() {
+    fn only_requests_that_open_a_session_are_marked() {
         let env = BTreeMap::from([("A".to_string(), "1".to_string())]);
         for method in ["session/new", "session/load", "session/resume"] {
             let line = format!(r#"{{"id":1,"method":"{method}","params":{{"_meta":{{"x":2}}}}}}"#);
-            let sent: Value = serde_json::from_str(&with_env(&line, &env)).unwrap();
-            assert_eq!(sent["params"]["_meta"], serde_json::json!({"x": 2, ENV_META_KEY: env}));
+            let sent: Value = serde_json::from_str(&marked(&line, &env)).unwrap();
+            let meta = serde_json::json!({"x": 2, END_META_KEY: true, ENV_META_KEY: env});
+            assert_eq!(sent["params"]["_meta"], meta);
+            let sent: Value = serde_json::from_str(&marked(&line, &BTreeMap::new())).unwrap();
+            assert_eq!(sent["params"]["_meta"], serde_json::json!({"x": 2, END_META_KEY: true}));
         }
         let prompt = r#"{"id":2,"method":"session/prompt","params":{}}"#;
-        assert_eq!(with_env(prompt, &env), prompt);
+        assert_eq!(marked(prompt, &env), prompt);
         assert!(environment(&["*".to_string()]).is_err());
         assert!(environment(&["PAT*".to_string()]).unwrap().contains_key("PATH"));
         assert!(environment(&["PAT".to_string()]).unwrap().is_empty());

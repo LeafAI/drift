@@ -324,7 +324,7 @@ impl AcpServer {
                 .await
         };
 
-        Self::take_session_env(&state, &session.id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &session.id, req.meta.as_ref(), &epoch);
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory. Tool
@@ -511,7 +511,7 @@ impl AcpServer {
         }
 
         let id = DriftSessionId(raw_id.clone());
-        Self::take_session_env(&state, &id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch);
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let mut meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
@@ -566,13 +566,19 @@ impl AcpServer {
         Self::replay_session_history(&state, &session_id, &connection, page).await;
     }
 
-    /// Gives the session the variables that came with a request for it (`drift acp --attach-env`).
-    fn take_session_env(
+    /// Takes what `drift acp --attach` puts in a request for a session: whether the session ends
+    /// with the connection, and the variables of `--attach-env`.
+    fn take_attach_meta(
         state: &ServerState,
         id: &DriftSessionId,
         meta: Option<&serde_json::Map<String, serde_json::Value>>,
         epoch: &ConnectionEpoch,
     ) {
+        if meta.and_then(|m| m.get(crate::acp_attach::END_META_KEY))
+            == Some(&serde_json::Value::Bool(true))
+        {
+            epoch.end_with_me(&id.0);
+        }
         let Some(given) = meta.and_then(|m| m.get(crate::acp_attach::ENV_META_KEY)) else {
             return;
         };
@@ -643,7 +649,7 @@ impl AcpServer {
             return;
         }
         let id = DriftSessionId(raw_id.clone());
-        Self::take_session_env(&state, &id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch);
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let _ = responder
