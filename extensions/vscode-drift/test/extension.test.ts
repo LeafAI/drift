@@ -246,7 +246,7 @@ suite('Drift Script VSCode Extension Tests', () => {
     const pkgPath = path.join(extensionRoot, 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
-    assert.ok(pkg.devDependencies.vsce, 'Should have vsce devDependency for packaging');
+    assert.ok(pkg.devDependencies['@vscode/vsce'], 'Should have vsce devDependency for packaging');
   });
 
   test('Extension Packaging: Categories should include valid VSCode categories', () => {
