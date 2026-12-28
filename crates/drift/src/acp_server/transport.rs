@@ -22,21 +22,39 @@ impl AcpServer {
         // exits when this connection ends.
         let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::default());
 
-        Self::agent_component(state, epoch)
-            // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
-            // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe
-            // buffer fills because the peer isn't reading fast enough, a
-            // non-blocking write fails with EAGAIN (os error 35), which
-            // propagates through the transport task and kills the JSON-RPC
-            // server.  tokio's stdout handles backpressure by blocking in
-            // `spawn_blocking` instead — the process stays alive and recovers
-            // once the peer catches up.
-            .connect_to(ByteStreams::new(
-                tokio::io::stdout().compat_write(),
-                tokio::io::stdin().compat(),
-            ))
-            .await
-            .map_err(AcpServerError::ProtocolError)?;
+        // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
+        // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe
+        // buffer fills because the peer isn't reading fast enough, a
+        // non-blocking write fails with EAGAIN (os error 35), which
+        // propagates through the transport task and kills the JSON-RPC
+        // server.  tokio's stdout handles backpressure by blocking in
+        // `spawn_blocking` instead — the process stays alive and recovers
+        // once the peer catches up.
+        let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+        let session = state.preload_session_id.clone();
+        let agent = Self::agent_component(state, epoch);
+        if session.is_none() {
+            agent
+                .connect_to(ByteStreams::new(stdout.compat_write(), stdin.compat()))
+                .await
+                .map_err(AcpServerError::ProtocolError)?;
+        } else {
+            // `--session`: the client's first `session/new` resumes it (see `acp_resume`).
+            let (to_agent, agent_in) = tokio::io::duplex(64 * 1024);
+            let (agent_out, from_agent) = tokio::io::duplex(64 * 1024);
+            let resume = crate::acp_resume::Resume::new(session);
+            let served =
+                agent.connect_to(ByteStreams::new(agent_out.compat_write(), agent_in.compat()));
+            let relayed = resume.relay(
+                tokio::io::BufReader::new(stdin),
+                stdout,
+                to_agent,
+                tokio::io::BufReader::new(from_agent),
+            );
+            let (served, relayed) = tokio::join!(served, relayed);
+            served.map_err(AcpServerError::ProtocolError)?;
+            relayed.map_err(|e| AcpServerError::Internal(format!("stdio: {e}")))?;
+        }
 
         info!("Drift ACP server shutdown complete.");
         Ok(())

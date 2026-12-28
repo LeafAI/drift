@@ -226,6 +226,20 @@ drift acp --listen 127.0.0.1:8700 --listen-secret mysecret
 # client connects to ws://127.0.0.1:8700/acp?token=mysecret
 ```
 
+A client that starts its agent as a child process, such as an editor, can use a daemon that already runs instead of starting one:
+
+```sh
+drift acp --stream --attach                    # the daemon at 127.0.0.1:8765
+drift acp --attach wss://host.example/acp      # or any other
+```
+
+`--session <id>` works the same with and without `--attach`: the client's first `session/new` resumes that session and is sent
+its history; later ones make new sessions, and an unknown id is an error. A resumed session keeps the folder it was made in.
+
+The process only relays stdio to the daemon: sessions, configuration, the vault, tools and whether output is streamed are the
+daemon's. Set `DRIFT_ATTACH_SECRET` to a daemon's `--listen-secret`; a daemon that wants a user login cannot be attached to. It
+exits with an error if there is no daemon or the connection is lost.
+
 ### `drift run` — Drift Script Runner
 
 Executes a `.drift` script file with full AI bindings (ACP, LLM, MCP,

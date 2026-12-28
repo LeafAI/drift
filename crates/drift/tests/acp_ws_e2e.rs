@@ -1887,3 +1887,275 @@ async fn ws_closing_a_delegation_session_leaves_it_running() {
     assert_eq!(session_entry(&list, &child)["_meta"]["delegation"]["status"], "completed");
     let _ = server.kill().await;
 }
+
+// ---- `drift acp --attach` -------------------------------------------------------------
+
+/// A bridge to the daemon at `addr`, its stderr in `home/attach-stderr.log`.
+fn spawn_attach(home: &std::path::Path, addr: &str, env: &[(&str, &str)]) -> Child {
+    let log = std::fs::File::create(home.join("attach-stderr.log")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_drift"));
+    cmd.args(["acp", "--stream", "--attach", addr])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("HTTP_PROXY", "http://127.0.0.1:9") // not for this machine
+        .env_remove("DRIFT_ATTACH_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log))
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.spawn().expect("spawn drift acp --attach")
+}
+
+async fn exit_of(mut child: Child) -> std::process::ExitStatus {
+    tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
+        .await
+        .expect("the bridge did not exit")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn attach_serves_stdio_from_the_daemon_and_ends_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("from the daemon")),
+        )
+        .mount(&mock)
+        .await;
+    write_config(home.path(), &mock.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut daemon = spawn_drift_ws_with_fast_keepalive(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+
+    // The bridge's own home is empty: it needs no configuration and no provider.
+    let own = tempfile::tempdir().unwrap();
+    let mut bridge = spawn_attach(own.path(), &addr, &[]);
+    let mut stdin = bridge.stdin.take().unwrap();
+    let mut reader = BufReader::new(bridge.stdout.take().unwrap());
+    let reply = |id: i64| move |v: &Value| (v["id"] == json!(id)).then(|| v.clone());
+    send_stdio(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    let init: Value = read_until_stdio(&mut reader, reply(1)).await;
+    assert!(init["result"]["agentCapabilities"].is_object(), "{init}");
+    let cwd = own.path().to_str().unwrap();
+    send_stdio(&mut stdin, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
+    let new: Value = read_until_stdio(&mut reader, reply(2)).await;
+    let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    // Idle past the daemon's keepalive: its pings must be answered.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    send_stdio(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "hi"}]}),
+    )
+    .await;
+    let mut said = String::new();
+    let done: Value = read_until_stdio(&mut reader, |v| {
+        said.push_str(&extract_chunk_text(v).unwrap_or_default());
+        (v["id"] == json!(3)).then(|| v.clone())
+    })
+    .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert_eq!(said, "from the daemon");
+
+    daemon.kill().await.unwrap();
+    assert!(!exit_of(bridge).await.success(), "losing the daemon is a failure");
+    let log = std::fs::read_to_string(own.path().join("attach-stderr.log")).unwrap();
+    assert!(log.contains("connection to the drift daemon ended"), "{log}");
+}
+
+#[tokio::test]
+async fn attach_ends_well_with_its_input_and_fails_without_a_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+    let addr = format!("127.0.0.1:{}", free_port().await);
+
+    let mut bridge = spawn_attach(home.path(), &addr, &[]);
+    let mut out = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut bridge.stdout.take().unwrap(), &mut out)
+        .await
+        .unwrap();
+    assert!(!exit_of(bridge).await.success());
+    assert!(out.is_empty(), "no agent was started: {out}");
+    let log = std::fs::read_to_string(home.path().join("attach-stderr.log")).unwrap();
+    assert!(log.contains("no drift daemon at"), "{log}");
+
+    let _daemon = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut bridge = spawn_attach(home.path(), &addr, &[]);
+    let mut stdin = bridge.stdin.take().unwrap();
+    let mut reader = BufReader::new(bridge.stdout.take().unwrap());
+    send_stdio(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    drop(stdin); // what was asked before the end is still answered
+    let init: Value =
+        read_until_stdio(&mut reader, |v| (v["id"] == json!(1)).then(|| v.clone())).await;
+    assert!(init["result"].is_object(), "{init}");
+    assert!(exit_of(bridge).await.success());
+}
+
+#[tokio::test]
+async fn attach_takes_the_listen_secret_from_the_environment() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_drift"));
+    daemon
+        .args(["acp", "--loop", "__e2e_none__", "--listen", &addr, "--listen-secret", "s3 cr&t"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _daemon = daemon.spawn().unwrap();
+    wait_for_port(&addr).await;
+
+    let refused = spawn_attach(home.path(), &addr, &[]);
+    assert!(!exit_of(refused).await.success());
+    let log = std::fs::read_to_string(home.path().join("attach-stderr.log")).unwrap();
+    assert!(log.contains("DRIFT_ATTACH_SECRET") && !log.contains("cr&t"), "{log}");
+
+    let mut bridge = spawn_attach(home.path(), &addr, &[("DRIFT_ATTACH_SECRET", "s3 cr&t")]);
+    let mut stdin = bridge.stdin.take().unwrap();
+    let mut reader = BufReader::new(bridge.stdout.take().unwrap());
+    send_stdio(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    let init: Value =
+        read_until_stdio(&mut reader, |v| (v["id"] == json!(1)).then(|| v.clone())).await;
+    assert!(init["result"].is_object(), "{init}");
+}
+
+async fn wait_for_port(addr: &str) {
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("nothing listens on {addr}");
+}
+
+/// `--session` is the same whether this process is the agent or relays to a daemon.
+#[tokio::test]
+async fn the_first_new_session_resumes_the_named_one_with_and_without_attach() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body("noted")))
+        .mount(&mock)
+        .await;
+    write_config(home.path(), &mock.uri());
+    let drift = |args: &[&str], stdio: fn() -> Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_drift"))
+            .args(["acp", "--loop", "__e2e_none__"])
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .current_dir(home.path())
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let cwd = home.path().to_str().unwrap().to_string();
+    let new = json!({"cwd": cwd, "mcpServers": []});
+
+    // A session with something said in it.
+    let mut first = drift(&[], Stdio::piped);
+    let mut stdin = first.stdin.take().unwrap();
+    let mut reader = BufReader::new(first.stdout.take().unwrap());
+    let reply = |id: i64| move |v: &Value| (v["id"] == json!(id)).then(|| v.clone());
+    send_stdio(&mut stdin, 1, "session/new", new.clone()).await;
+    let made: Value = read_until_stdio(&mut reader, reply(1)).await;
+    let session = made["result"]["sessionId"].as_str().unwrap().to_string();
+    send_stdio(
+        &mut stdin,
+        2,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "remember the heron"}]}),
+    )
+    .await;
+    let _: Value = read_until_stdio(&mut reader, reply(2)).await;
+    drop(stdin);
+    assert!(exit_of(first).await.success());
+
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let _daemon = drift(&["--listen", &addr], Stdio::null);
+    wait_for_port(&addr).await;
+
+    for attached in [false, true] {
+        let client = |id: &str| match attached {
+            true => drift_attach(home.path(), &addr, id),
+            false => drift(&["--session", id], Stdio::piped),
+        };
+        let mut child = client(&session);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        send_stdio(&mut stdin, 1, "session/new", new.clone()).await;
+        let resumed: Value = read_until_stdio(&mut reader, reply(1)).await;
+        assert_eq!(resumed["result"]["sessionId"], json!(session), "{attached}: {resumed}");
+        assert!(resumed["result"]["modes"].is_object(), "{attached}: {resumed}");
+        let history: Value = read_until_stdio(&mut reader, |v| {
+            v.to_string().contains("remember the heron").then(|| v.clone())
+        })
+        .await;
+        assert_eq!(history["params"]["sessionId"], json!(session), "{attached}");
+        send_stdio(&mut stdin, 2, "session/new", new.clone()).await;
+        let other: Value = read_until_stdio(&mut reader, reply(2)).await;
+        assert_ne!(other["result"]["sessionId"], json!(session), "{attached}");
+        assert!(other["result"]["sessionId"].is_string(), "{attached}: {other}");
+        drop(stdin);
+        assert!(exit_of(child).await.success(), "{attached}");
+
+        let mut child = client("20000101000000");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        for id in [1, 2] {
+            send_stdio(&mut stdin, id, "session/new", new.clone()).await;
+            let refused: Value = read_until_stdio(&mut reader, reply(id)).await;
+            assert!(
+                refused["error"].to_string().contains("session not found"),
+                "{attached}: {refused}"
+            );
+        }
+    }
+}
+
+fn drift_attach(home: &std::path::Path, addr: &str, session: &str) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--attach", addr, "--session", session])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}

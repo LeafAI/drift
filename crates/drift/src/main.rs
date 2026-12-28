@@ -3,10 +3,12 @@
 //! A composable AI agent built in pure Rust. It runs as an ACP (Agent Client Protocol)
 //! agent, communicating over stdio using the official Rust ACP SDK.
 
+mod acp_attach;
 pub mod acp_permission;
+mod acp_resume;
 pub mod acp_server;
 pub mod acp_ws;
-pub mod agent_conn;
+mod agent_conn;
 pub mod agent_link;
 pub mod agent_oauth;
 pub mod agent_peers;
@@ -393,8 +395,9 @@ pub(crate) struct AcpArgs {
     #[arg(long)]
     no_session_persistence: bool,
 
-    /// Resume an existing session by ID. The session is loaded from disk and
-    /// restored into memory before the ACP server starts accepting requests.
+    /// Resume an existing session by ID: the client's first `session/new`
+    /// gets that session, followed by its history. It fails if there is no
+    /// such session.
     #[arg(long, conflicts_with = "claude")]
     session: Option<String>,
 
@@ -436,6 +439,24 @@ pub(crate) struct AcpArgs {
     /// behavior is unchanged (stdio transport only).
     #[arg(long, value_name = "ADDR")]
     listen: Option<std::net::SocketAddr>,
+
+    /// Serve ACP on stdio from a `drift acp --listen` daemon that already runs
+    /// instead of starting an agent: give its `host:port` or `ws://`/`wss://`
+    /// URL, or nothing for 127.0.0.1:8765. With `--session` the daemon's session of that id
+    /// is resumed. Sessions, configuration, vault,
+    /// tools and `--stream` are the daemon's. A daemon's `--listen-secret` is
+    /// read from DRIFT_ATTACH_SECRET.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        num_args = 0..=1,
+        default_missing_value = acp_attach::DEFAULT_TARGET,
+        conflicts_with_all = [
+            "provider", "model", "api_key", "base_url", "loop", "no_session_persistence",
+            "claude", "agent", "cwd", "profiles", "listen",
+        ]
+    )]
+    attach: Option<String>,
 
     /// Shared secret for the WebSocket transport. When set, clients must
     /// connect with `?token=<value>` in the URL query or the upgrade is
@@ -943,6 +964,10 @@ async fn build_acp_server(
 }
 
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    // Nothing of this process's own is set up: no configuration is read and no vault opened.
+    if let Some(target) = &args.attach {
+        return Ok(acp_attach::run(target, args.session.clone()).await?);
+    }
     // If `--cwd` is provided, switch to it before anything else so that
     // `derive_project_name()` (used to scope session storage on disk) resolves
     // to the directory the session was originally created under. This matters
@@ -1269,6 +1294,9 @@ fn build_gate(
 
 #[cfg(feature = "chat")]
 async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    if args.attach.is_some() {
+        return Err("--attach is for `drift acp`, not for chat".into());
+    }
     chat::run_chat(args).await
 }
 
