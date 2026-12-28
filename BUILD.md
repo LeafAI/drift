@@ -118,6 +118,8 @@ systemctl --user restart drift.service
 journalctl --user -u drift.service
 ```
 
+See [Logs](#logs) for what is in there.
+
 Use `systemctl --user mask --now drift.service` to opt out for one user.
 Use `systemctl --user unmask drift.service` to restore login startup.
 The packages leave `~/.drift` intact on removal.
@@ -254,3 +256,30 @@ A plain `cargo build -p drift` is the lean CLI/ACP agent. These rules keep it th
   Release packaging lists its features explicitly (`Makefile`, `build-target.yml`).
 - Agent tools such as `web_fetch`, `web_download` and `web_crawl` are not the web UI and
   are independent of the `web` feature.
+
+## Logs
+
+`--log-to` says where the log goes. The default, `auto`, uses the log of the operating system when drift runs as a service and
+files otherwise. An agent that an editor started always uses files: its stderr belongs to the editor.
+
+| | Service on Linux | Service on macOS | Anything else |
+|---|---|---|---|
+| journald | everything | | |
+| Unified log | | everything, long messages cut | |
+| `~/.drift/drift.log` | only what journald did not take | about no session | about no session |
+| `drift.log` in the session directory | only what journald did not take | about that session | about that session |
+
+```sh
+# Linux
+journalctl --user -u drift -f
+journalctl --user -u drift -p warning --since today
+journalctl --user DRIFT_SESSION=<session id>
+
+# macOS; Console.app shows the same
+log stream --predicate 'subsystem == "com.leafai.drift"'
+log show --last 1h --predicate 'subsystem == "com.leafai.drift" AND eventMessage CONTAINS "<session id>"'
+```
+
+A log file is for its owner only. At 10 MB it is set aside as `drift.log.1`, and two of those are kept. On macOS
+`~/.drift/drift.stderr.log` has what drift says before its log is open, and crashes. The audit logs are separate files and are
+never moved or removed. `--log-to file` and `--log-to system` choose without looking at how drift was started.

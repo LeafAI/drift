@@ -440,14 +440,18 @@ impl AcpServer {
         let turn_conn = connection.clone();
         let task = async move {
             use futures::FutureExt;
-            let handled = std::panic::AssertUnwindSafe(Self::handle_prompt_request(
-                state, prompt, responder, turn_conn, epoch, ticket, expiry,
-            ))
-            .catch_unwind()
+            let session = prompt.session_id.0.to_string();
+            crate::log_writer::scope(&session, async move {
+                let handled = std::panic::AssertUnwindSafe(Self::handle_prompt_request(
+                    state, prompt, responder, turn_conn, epoch, ticket, expiry,
+                ))
+                .catch_unwind()
+                .await;
+                if let Err(payload) = handled {
+                    error!("prompt handler panicked: {}", panic_message(payload.as_ref()));
+                }
+            })
             .await;
-            if let Err(payload) = handled {
-                error!("prompt handler panicked: {}", panic_message(payload.as_ref()));
-            }
             Ok::<(), AcpError>(())
         };
         if keep_running {

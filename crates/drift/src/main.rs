@@ -53,6 +53,7 @@ pub mod slash;
 mod stall_detector;
 #[cfg(feature = "multiuser")]
 pub(crate) mod supervisor;
+mod system_log;
 pub mod tool_diff;
 mod usage;
 mod usage_diagnostics;
@@ -105,6 +106,11 @@ const VERSION: &str = concat!(
 struct Cli {
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Where the log goes. As a service: journald on Linux, the unified log
+    /// and files on macOS. Otherwise: files under ~/.drift.
+    #[arg(long, value_enum, default_value = "auto")]
+    log_to: log_writer::Target,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -589,25 +595,13 @@ fn main() {
 async fn run_main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
-    // Logs go to per-session files (and a global fallback), never stderr —
+    // Logs go to files or the system log, never stderr —
     // stderr is part of the ACP stdio channel and any output there leaks into
     // the client's transcript.
     if let Some(home) = dirs::home_dir() {
         log_writer::set_fallback_log(home.join(".drift").join("drift.log"));
     }
-    let subscriber = tracing_subscriber::FmtSubscriber::builder()
-        .with_max_level(match cli.log_level.as_str() {
-            "trace" => tracing::Level::TRACE,
-            "debug" => tracing::Level::DEBUG,
-            "warn" => tracing::Level::WARN,
-            "error" => tracing::Level::ERROR,
-            _ => tracing::Level::INFO,
-        })
-        .with_writer(log_writer::SessionLogMakeWriter)
-        .with_ansi(false)
-        .finish();
-
-    tracing::subscriber::set_global_default(subscriber)?;
+    log_writer::init(&cli.log_level, cli.log_to)?;
 
     let common_args = cli.common_args;
     match cli.command {

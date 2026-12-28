@@ -3028,6 +3028,29 @@ impl ProviderClient {
 // Section: Tests
 // ============================================================================
 
+/// A URL as it may be logged: a proxy URL can hold a user name and a password.
+pub(crate) fn without_login(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut u) if u.has_host() => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        _ => "(set, but not a URL)".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod without_login_tests {
+    use super::without_login;
+
+    #[test]
+    fn a_logged_url_has_no_login() {
+        assert_eq!(without_login("http://user:pw@127.0.0.1:1080"), "http://127.0.0.1:1080/");
+        assert!(!without_login("user:pw@127.0.0.1:1080").contains("pw"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

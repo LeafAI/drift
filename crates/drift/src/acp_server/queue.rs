@@ -114,7 +114,8 @@ impl AcpServer {
         let request_id = ticket.id().to_string();
         let id = request_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let manager = state.session_manager.clone();
+        crate::log_writer::spawn_for(manager, session.clone(), async move {
             use futures::FutureExt;
             let lock = state.session_manager.turn_guard(&session).await;
             let Some(_guard) = ticket.begin(lock).await else {
@@ -264,7 +265,7 @@ impl AcpServer {
                 tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
             let stream_state = state.clone();
             let stream_raw_id = raw_id.to_string();
-            let handle = tokio::spawn(async move {
+            let handle = crate::log_writer::spawn(async move {
                 // Reasoning deltas arrive token-by-token, which renders as choppy
                 // text on the client. Coalesce consecutive thinking pieces into
                 // one thought chunk, flushing when any of these happens first:

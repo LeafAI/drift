@@ -140,7 +140,7 @@ impl AcpServer {
         task_id: String,
         cancel_token: tokio_util::sync::CancellationToken,
     ) {
-        tokio::spawn(async move {
+        crate::log_writer::spawn(async move {
             let began = std::time::Instant::now();
             let timeout = background_timeout(&arguments);
             let run = Self::run_background_exec(
@@ -253,7 +253,7 @@ impl AcpServer {
         let tool_name = tool.to_string();
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _raise = drift_tools::cancel::RaiseOnDrop(abandoned.clone());
-        let job = tokio::task::spawn_blocking(move || {
+        let job = crate::log_writer::spawn_blocking(move || {
             let _scope = drift_tools::cancel::enter(abandoned);
             registry.execute_checked_with(&tool_name, &arguments, permissions.as_ref(), &ctx)
         });
@@ -342,12 +342,12 @@ impl AcpServer {
         cancel_token: tokio_util::sync::CancellationToken,
         progress: drift_core::ProgressHandle,
     ) {
-        tokio::spawn(async move {
+        crate::log_writer::spawn(async move {
             let registry = Arc::clone(&state.tool_registry);
             let ctx = Self::make_session_context(&state, &session_id).await;
 
             let crawl_args = tool_args.clone();
-            let crawl = tokio::task::spawn_blocking(move || {
+            let crawl = crate::log_writer::spawn_blocking(move || {
                 let report: &(dyn Fn(serde_json::Value) + Send + Sync) =
                     &|value| *progress.write().unwrap() = Some(value);
                 registry.execute_checked_with_progress(
