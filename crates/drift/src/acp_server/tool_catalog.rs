@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 /// Shown in full. `tools.always` adds to these.
 const ALWAYS: &[&str] = &[
     "shell_exec",
+    "code_exec",
     "file_read",
     "file_edit",
     "file_write",
@@ -53,11 +54,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("web", "save a page or a whole site to disk", &["web_download", "web_crawl"]),
-    (
-        "scripts",
-        "one script that makes many tool calls; Drift Script",
-        &["code_exec", "script_exec"],
-    ),
+    ("scripts", "run a piece of Drift Script", &["script_exec"]),
     ("agents", "hand work to a sub-agent and check on it", &["delegate", "delegation_check"]),
     ("schedule", "resume work at a later time, reminders", &["schedule_wakeup"]),
     (

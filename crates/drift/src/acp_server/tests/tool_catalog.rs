@@ -105,21 +105,20 @@ async fn the_list_is_everything_unless_the_config_says_compact() {
     };
     let compact = offered(&state, &session.id).await;
     let (_, description) = compact.iter().find(|(n, _)| n == "use_tool").unwrap();
-    for hidden in ["file_copy", "delegate", "schedule_wakeup", "code_exec"] {
+    for hidden in ["file_copy", "delegate", "schedule_wakeup"] {
         assert!(description.contains(hidden), "{hidden} is not named: {description}");
     }
     assert!(!description.contains("file_read"), "{description}");
-    assert!(!state.base_system_prompt().contains("code_exec"), "the prompt names a hidden tool");
+    assert!(compact.iter().any(|(n, _)| n == "code_exec"), "the system prompt tells of it");
     let compact = names(compact);
     assert!(compact.contains(&"file_read".into()) && compact.contains(&"plan".into()));
     assert!(!compact.contains(&"file_copy".into()) && !compact.contains(&"delegate".into()));
 
     let mut config = (*state.config).clone();
-    config.tools.always = vec!["delegate".into(), "code_exec".into()];
+    config.tools.always = vec!["delegate".into()];
     state.config = Arc::new(config.clone());
     state.session_manager.set_tool_catalog(&session.id, None);
     assert!(names(offered(&state, &session.id).await).contains(&"delegate".into()));
-    assert!(state.base_system_prompt().contains("code_exec"));
 
     config.tools = ToolsConfig::default();
     state.config = Arc::new(config);
