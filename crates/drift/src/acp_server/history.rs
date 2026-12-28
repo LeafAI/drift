@@ -18,6 +18,15 @@ pub(super) struct ReplayedOutcome {
     pub(super) error: Option<String>,
 }
 
+/// The tool that a stored `use_tool` call ran, with the id of the call.
+fn ran_by_use_tool(name: &str, id: &str, input: &serde_json::Value) -> Option<(String, String)> {
+    if name != drift_tools::USE_TOOL_NAME {
+        return None;
+    }
+    let (tool, arguments) = tool_catalog::unwrap_call(input)?;
+    arguments.map(|_| (id.to_string(), tool))
+}
+
 impl AcpServer {
     /// Streams `session_id`'s entire in-memory conversation history back to
     /// the client via `session/update` notifications, per ACP `session/load`
@@ -121,9 +130,10 @@ impl AcpServer {
         // What `code_exec` scripts called, by script call id, in the order they ran. Only a
         // `code_exec` result has any, and the trajectory they are read from can be hundreds
         // of megabytes, so it is opened only for a page that holds one.
-        let ran_script = messages.iter().any(
-            |m| matches!(m, Message::Tool(t) if t.tool.name == drift_tools::CODE_EXEC_TOOL_NAME),
-        );
+        let ran_script = messages.iter().any(|m| {
+            matches!(m, Message::Tool(t) if t.tool.name == drift_tools::CODE_EXEC_TOOL_NAME
+                || t.tool.name == drift_tools::USE_TOOL_NAME)
+        });
         let mut script_calls = if ran_script {
             Self::script_calls_by_parent(
                 state.session_manager.load_nested_trajectory(session_id).await,
@@ -132,6 +142,8 @@ impl AcpServer {
             Default::default()
         };
 
+        // The tool each `use_tool` call ran, by call id: its result is shown under that name too.
+        let mut ran: HashMap<String, String> = HashMap::new();
         for (index, message) in messages.iter().enumerate() {
             if index > 0 && index % REPLAY_YIELD_EVERY == 0 {
                 tokio::task::yield_now().await;
@@ -167,6 +179,7 @@ impl AcpServer {
                     }
                 }
                 StoredMessage::ToolCall { tool_name, tool_call_id, input } => {
+                    ran.extend(ran_by_use_tool(&tool_name, &tool_call_id, &input));
                     send(Self::replay_tool_call_update(&tool_name, &tool_call_id, input));
                 }
                 StoredMessage::ReasonedToolCall { text, reasoning, tool_calls, .. } => {
@@ -181,6 +194,11 @@ impl AcpServer {
                         )));
                     }
                     for call in tool_calls {
+                        ran.extend(ran_by_use_tool(
+                            &call.tool_name,
+                            &call.tool_call_id,
+                            &call.input,
+                        ));
                         send(Self::replay_tool_call_update(
                             &call.tool_name,
                             &call.tool_call_id,
@@ -189,6 +207,7 @@ impl AcpServer {
                     }
                 }
                 StoredMessage::Tool { tool_name, tool_call_id, output, error } => {
+                    let tool_name = ran.remove(&tool_call_id).unwrap_or(tool_name);
                     // The calls a script made ran before it finished, so they come first.
                     for call in script_calls.remove(&tool_call_id).unwrap_or_default() {
                         send(Self::replay_tool_call_update_under(
@@ -320,6 +339,14 @@ impl AcpServer {
         input: serde_json::Value,
         parent: Option<&str>,
     ) -> SessionUpdate {
+        // Live, a call through `use_tool` is shown as the call it stands for.
+        let (inner, input) = match tool_catalog::unwrap_call(&input) {
+            Some((name, Some(arguments))) if tool_name == drift_tools::USE_TOOL_NAME => {
+                (Some(name), arguments)
+            }
+            _ => (None, input),
+        };
+        let tool_name = inner.as_deref().unwrap_or(tool_name);
         let mut meta = tool_call_meta(tool_name);
         if let Some(parent) = parent {
             meta.insert(PARENT_TOOL_CALL_META_KEY.into(), parent.into());

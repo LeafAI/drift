@@ -51,6 +51,33 @@ pub(crate) struct ConfigSource {
     last_good: std::sync::Mutex<Option<std::sync::Arc<DriftConfig>>>,
 }
 
+/// `tools:` in config.yaml.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsConfig {
+    #[serde(default)]
+    pub mode: ToolsMode,
+    /// With `compact`: more tools to keep in the list, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolsMode {
+    /// Every tool with its definition.
+    #[default]
+    Full,
+    /// The tools most work needs, and `use_tool`, which reaches the others.
+    Compact,
+}
+
+impl ToolsConfig {
+    pub fn is_compact(&self) -> bool {
+        self.mode == ToolsMode::Compact
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DriftConfig {
     /// The file this was loaded from, so [`Self::latest`] can read it again. `None` for a
@@ -144,6 +171,10 @@ pub struct DriftConfig {
     /// from the model's tool list. Calls a script makes are checked like direct ones either way.
     #[serde(default)]
     pub code_mode: Option<bool>,
+
+    /// Which tools the model's tool list holds. See [`ToolsConfig`].
+    #[serde(default)]
+    pub tools: ToolsConfig,
 
     /// How many background tasks (`shell_exec`, `script_exec` or `code_exec` called with
     /// `background: true`) one session may have running at once. Unset means

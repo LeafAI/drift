@@ -4,7 +4,7 @@ use aisdk::core::messages::Message;
 #[cfg(test)]
 use aisdk::core::messages::{AssistantMessage, SystemMessage, UserMessage};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -372,9 +372,47 @@ pub struct SessionManager {
     /// Runtime-only report batches, shared by clones. Registration is synchronous so a
     /// spawned waiter cannot miss a report merely because its task has not been polled.
     pending_followups: Arc<std::sync::Mutex<std::collections::HashSet<SessionId>>>,
+    /// The tool list of each session with `tools.mode: compact`. Runtime-only: a restarted process
+    /// makes a new one.
+    tool_catalogs: Arc<std::sync::Mutex<HashMap<SessionId, ToolCatalog>>>,
+}
+
+/// What a session's model was shown of its tools, fixed when the session first asked it.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCatalog {
+    /// The tools in the model's list.
+    pub shown: BTreeSet<String>,
+    /// The tools that are reached through `use_tool`.
+    pub known: BTreeSet<String>,
+    /// Those of `known` the model has not been told about.
+    pub added: BTreeSet<String>,
+    /// The description of `use_tool`.
+    pub description: String,
 }
 
 impl SessionManager {
+    fn catalogs(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, ToolCatalog>> {
+        self.tool_catalogs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn tool_catalog(&self, id: &SessionId) -> Option<ToolCatalog> {
+        self.catalogs().get(id).cloned()
+    }
+
+    /// Sets the session's catalog, or with `None` forgets it, so that the next one is made anew.
+    pub fn set_tool_catalog(&self, id: &SessionId, catalog: Option<ToolCatalog>) {
+        let mut catalogs = self.catalogs();
+        match catalog {
+            Some(catalog) => catalogs.insert(id.clone(), catalog),
+            None => catalogs.remove(id),
+        };
+    }
+
+    /// The tools the model has not been told about; they count as told from now on.
+    pub fn take_added_tools(&self, id: &SessionId) -> BTreeSet<String> {
+        self.catalogs().get_mut(id).map(|c| std::mem::take(&mut c.added)).unwrap_or_default()
+    }
+
     /// Marks a report batch before spawning its follow-up task.
     /// Call only after the report is appended to history. A snapshot that lands between the
     /// append and this call leaves one redundant follow-up (bounded, one generation); marking
@@ -418,6 +456,7 @@ impl SessionManager {
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
             pending_followups: Arc::default(),
+            tool_catalogs: Arc::default(),
         }
     }
 
@@ -437,6 +476,7 @@ impl SessionManager {
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
             pending_followups: Arc::default(),
+            tool_catalogs: Arc::default(),
         }
     }
 
@@ -823,6 +863,7 @@ impl SessionManager {
     /// deleting a session a user asked to remove. See
     /// [`delete_persisted_session`](Self::delete_persisted_session) for that.
     pub async fn delete_session(&self, id: &SessionId) -> Result<(), CoreError> {
+        self.set_tool_catalog(id, None);
         let mut sessions = self.sessions.write().await;
         sessions
             .remove(id)
@@ -2110,6 +2151,7 @@ impl SessionManager {
     /// The session remains on disk and can be restored later via
     /// [`restore_session`](Self::restore_session).
     pub async fn close_session(&self, id: &SessionId) -> Result<(), CoreError> {
+        self.set_tool_catalog(id, None);
         let persist_guard = self.persist_guard(id).await;
         let _held = persist_guard.lock().await;
 
@@ -2504,6 +2546,7 @@ impl Clone for SessionManager {
             turn_locks: Arc::clone(&self.turn_locks),
             persist_locks: Arc::clone(&self.persist_locks),
             pending_followups: Arc::clone(&self.pending_followups),
+            tool_catalogs: Arc::clone(&self.tool_catalogs),
         }
     }
 }

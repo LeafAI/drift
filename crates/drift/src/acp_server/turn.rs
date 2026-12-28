@@ -453,6 +453,13 @@ impl AcpServer {
                 }
             };
 
+            // From here on a call made through `use_tool` is the call it stands for. The
+            // conversation keeps `written_calls`, what the model wrote: its signed reasoning
+            // and the provider's cache depend on it.
+            let mut response = response;
+            let resolved = Self::resolve_use_tool(&state, session_id, &response.tool_calls).await;
+            let written_calls = std::mem::replace(&mut response.tool_calls, resolved);
+
             // Partition schema-only special tools from normal tool calls. The
             // special ones are intercepted here (async + SessionManager +
             // prompter in scope); aisdk's pre-executed placeholder results for
@@ -632,9 +639,12 @@ impl AcpServer {
             // Pre-executed results from aisdk for normal (non-special) calls only.
             // Special-tool placeholder results are intentionally excluded here so
             // their no-op output is never fed back to the LLM as a real result.
+            // Nor is the "not found" the SDK has for a tool that was not in the list.
+            let catalog = state.session_manager.tool_catalog(session_id);
             let normal_pre: Vec<ToolResult> = response
                 .tool_results
                 .iter()
+                .filter(|r| catalog.as_ref().is_none_or(|c| c.shown.contains(&r.name)))
                 .filter(|r| !drift_tools::is_special_tool(&r.name))
                 .filter(|r| Self::policy_refusal(&state, &r.name).is_none())
                 .filter(|r| !Self::is_deferred_placeholder(r))
@@ -768,7 +778,37 @@ impl AcpServer {
                 // tool names will not fire on this path. Only the ask-mode
                 // gap/fallback paths above and the no-pre-results path below
                 // route through `execute_tool_calls_with_hooks`.
-                normal_pre
+                //
+                // A call that came through `use_tool` has no inline result.
+                let todo: Vec<ToolCall> = normal_calls
+                    .iter()
+                    .filter(|c| {
+                        !normal_pre.iter().any(|r| match (&r.id, &c.id) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => r.name == c.name,
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let mut results = normal_pre;
+                if !todo.is_empty() {
+                    results.extend(
+                        Self::execute_tool_calls_with_hooks(
+                            &state.tool_registry,
+                            &state.mcp_client_manager,
+                            &todo,
+                            None,
+                            turn_bypass,
+                            Some(&spill),
+                            ctx.clone(),
+                            &state.hooks,
+                            state.default_tool_timeout,
+                            turn_client_invoker.clone(),
+                        )
+                        .await,
+                    );
+                }
+                results
             } else {
                 Self::execute_tool_calls_with_hooks(
                     &state.tool_registry,
@@ -847,7 +887,15 @@ impl AcpServer {
                     })
                 })
                 .collect();
-            if let Some(notice) = stall.observe(&observed) {
+            let notices: Vec<String> = [
+                stall.observe(&observed).map(|n| n.to_string()),
+                Self::new_tools_notice(&state, session_id),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !notices.is_empty() {
+                let notice = notices.join("\n\n");
                 tracing::info!(session = %session_id.0, "{notice}");
                 if let Some(last) = tool_results.last_mut() {
                     attach_notice(&mut last.content, &notice);
@@ -923,12 +971,16 @@ impl AcpServer {
             // every subsequent request built from that history with a 400.
             let mut turn_messages = Self::create_assistant_tool_call_messages(
                 &response.text,
-                &response.tool_calls,
+                &written_calls,
                 response.reasoning_content.as_deref(),
                 Self::effective_requires_reasoning_content(&state, session_id).await,
                 response.provider_replay.as_ref(),
             );
-            turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
+            turn_messages.extend(tool_results.into_iter().zip(&written_calls).map(
+                |(result, written)| {
+                    Self::create_tool_message(&ToolResult { name: written.name.clone(), ..result })
+                },
+            ));
             state.session_manager.add_messages(session_id, turn_messages).await?;
         }
     }

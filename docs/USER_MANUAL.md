@@ -264,6 +264,25 @@ All 18 built-in tools implement the `drift_tools::Tool` trait. Each tool has a `
 | `web_fetch` | Fetch content from a URL |
 | `web_download` | Download a file from a URL |
 
+### Which tools the model is shown
+
+Every tool's definition is sent with every request. `tools.mode: compact` in `~/.drift/config.yaml` sends the tools most work
+needs, and `use_tool`, which names all the others by group and reaches them:
+
+```yaml
+tools:
+  mode: compact        # default: full, every tool with its definition
+  always: [delegate]   # more tools to keep in the list
+```
+
+The model asks `use_tool` for a tool's definition once, then runs the tool through it. The worker policy, permissions, approvals,
+hooks and the client all see the tool that runs, not `use_tool`. A call that lacks a required parameter runs nothing and is
+answered with the definition.
+
+The list is fixed when a session first asks the model, so the provider's prompt cache stays valid. An MCP server with more than 10
+tools is reached through `use_tool`; one that connects later is announced with the next tool result. Compaction and a restart make
+the list anew. A workflow step always gets the tools it names, and `tools.mode` does not change workflows.
+
 ### Tool execution model
 
 - Tools are executed in **parallel** via `tokio::spawn` + `futures::future::join_all`

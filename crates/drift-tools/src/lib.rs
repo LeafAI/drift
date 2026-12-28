@@ -707,6 +707,8 @@ pub const DELEGATE_TOOL_NAME: &str = "delegate";
 pub const DELEGATION_CHECK_TOOL_NAME: &str = "delegation_check";
 /// Tool name surfaced to the LLM for running a script that composes other tool calls.
 pub const CODE_EXEC_TOOL_NAME: &str = "code_exec";
+/// Reaches the tools that are not in the model's list; see `tools.mode` in the configuration.
+pub const USE_TOOL_NAME: &str = "use_tool";
 /// Tool name for listing remembered outbound ACP peers. See `docs/agent-peers.md`.
 pub const AGENT_PEERS_TOOL_NAME: &str = "agent_peers";
 /// Not offered to the model until the dial exists. The schema is fixed now.
@@ -741,6 +743,7 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == DELEGATE_TOOL_NAME
         || name == DELEGATION_CHECK_TOOL_NAME
         || name == CODE_EXEC_TOOL_NAME
+        || name == USE_TOOL_NAME
         || name == AGENT_PEERS_TOOL_NAME
         || name == AGENT_OPEN_TOOL_NAME
         || name == AGENT_SESSION_TOOL_NAME
@@ -748,6 +751,36 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == SESSION_LIST_TOOL_NAME
         || name == PROMPT_TOOL_NAME
         || name == AGENT_CLOSE_TOOL_NAME
+}
+
+/// `groups` names the tools that can be reached, one group per line.
+pub fn use_tool_description(groups: &str) -> String {
+    format!(
+        "Use a tool that is not in your tool list. The tools below exist and work; only their \
+         definitions are left out to save space.\n\
+         1. `use_tool({{\"name\": \"<tool>\"}})` returns the tool's description and parameters. Do \
+         this once per tool, unless you already have the definition in this conversation.\n\
+         2. `use_tool({{\"name\": \"<tool>\", \"arguments\": {{...}}}})` runs it, with `arguments` \
+         as the parameters say. The answer, permissions and approvals are those of the tool itself.\n\
+         `name` can also be a group, which lists its tools; without a name you get every group as \
+         it is now. Prefer a tool of your own list when it does the job.\n\
+         {groups}"
+    )
+}
+
+pub fn use_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "description": "The tool, or a group of tools." },
+            "arguments": {
+                "type": "object",
+                "description": "The tool's parameters. Leave out to get its definition instead of running it.",
+                "additionalProperties": true
+            }
+        },
+        "additionalProperties": false
+    })
 }
 
 pub fn compact_tool_description() -> &'static str {

@@ -67,6 +67,16 @@ impl AcpServer {
             return Self::start_background_exec(state, session_id, ask, code, tc).await;
         }
         match tc.name.as_str() {
+            n if n == drift_tools::USE_TOOL_NAME => {
+                let answer = Self::answer_use_tool(state, session_id, &tc.arguments).await;
+                let is_error = answer.is_err();
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: answer.unwrap_or_else(|error| error),
+                    is_error,
+                    id: tc.id.clone(),
+                }
+            }
             n if n == drift_tools::CODE_EXEC_TOOL_NAME => {
                 let Some(code) = code else {
                     return err_result("code_exec is not available here".to_string());
