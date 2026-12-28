@@ -289,9 +289,10 @@ async fn test_execute_tool_calls_parallel_execution() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    // Each call waits until all three run, which only happens when they run at once. How long that
+    // takes depends on the machine and is not measured.
     struct SlowTool {
         counter: Arc<AtomicUsize>,
-        sleep_ms: u64,
     }
 
     impl DriftTool for SlowTool {
@@ -309,7 +310,13 @@ async fn test_execute_tool_calls_parallel_execution() {
             _ctx: &SessionContext,
         ) -> Result<Value, Box<dyn Error + Send + Sync>> {
             self.counter.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(self.sleep_ms));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while self.counter.load(Ordering::SeqCst) < 3 {
+                if std::time::Instant::now() > deadline {
+                    return Err("the other calls did not start while this one ran".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Ok(serde_json::json!({
                 "input": input,
                 "count": self.counter.load(Ordering::SeqCst)
@@ -319,7 +326,7 @@ async fn test_execute_tool_calls_parallel_execution() {
 
     let counter = Arc::new(AtomicUsize::new(0));
     let mut registry = ToolRegistry::new();
-    registry.register("slow_tool", SlowTool { counter: counter.clone(), sleep_ms: 100 });
+    registry.register("slow_tool", SlowTool { counter: counter.clone() });
     let registry = Arc::new(registry);
 
     let tool_calls = vec![
@@ -340,19 +347,13 @@ async fn test_execute_tool_calls_parallel_execution() {
         },
     ];
 
-    let start = std::time::Instant::now();
     let results =
         AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
-    let elapsed = start.elapsed();
 
     assert_eq!(results.len(), 3);
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 
-    assert!(
-        elapsed < Duration::from_millis(280),
-        "Parallel execution should take less than serial time (took {:?})",
-        elapsed
-    );
+    assert!(results.iter().all(|r| !r.is_error), "not run at once: {results:?}");
 }
 
 #[tokio::test]

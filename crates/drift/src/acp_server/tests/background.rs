@@ -38,7 +38,8 @@ async fn wait_for_report(
     session: &drift_core::Session,
     needle: &str,
 ) -> String {
-    for _ in 0..400 {
+    // Long, because a loaded machine can take seconds to start the 50 processes of one script.
+    for _ in 0..2400 {
         for m in state.session_manager.get_messages(&session.id).await.unwrap() {
             if let Message::User(u) = &m {
                 let text = u.content.to_string();

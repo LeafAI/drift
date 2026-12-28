@@ -277,6 +277,12 @@ fn write_loop(home: &std::path::Path, name: &str) {
     std::fs::write(dir.join("loop.yaml"), yaml).unwrap();
 }
 
+/// A temporary directory with a resolved path, which is how drift reports it: the one of macOS is
+/// behind a symlink.
+fn temp_dir() -> TempDir {
+    TempDir::new_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 /// Spawns `drift acp --loop <name>`, so the live workflow path (init -> agent
 /// -> evaluate) drives each session — this is the path that must thread the
 /// permission prompter through to tool execution.
@@ -630,7 +636,7 @@ async fn acp_binary_initialize_new_session_and_prompt() {
         .await;
 
     // 2. Isolated config pointing the binary at the mock.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // 3. Spawn the real binary and grab its stdio.
@@ -728,7 +734,7 @@ async fn acp_binary_set_config_option_system_prompt_takes_effect_on_next_turn() 
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -818,7 +824,7 @@ async fn acp_binary_set_config_option_blank_system_prompt_reverts_to_the_builtin
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -959,7 +965,7 @@ async fn acp_binary_set_config_option_blank_system_prompt_reverts_to_the_builtin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_initialize_advertises_system_prompt_config_option() {
     let mock = MockServer::start().await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -1024,7 +1030,7 @@ async fn acp_binary_model_can_update_session_title_via_session_info_update() {
     // session/list call below, which asks a *second*, freshly spawned
     // process (a different persisted store lookup) rather than the same
     // in-memory session.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_persistent(home.path());
@@ -1125,12 +1131,12 @@ async fn acp_binary_session_list_reports_per_session_cwd_updated_at_and_meta() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
-    let project_a = TempDir::new().unwrap();
+    let project_a = temp_dir();
     let project_a_cwd = project_a.path().to_str().expect("temp path is utf-8").to_string();
-    let project_b = TempDir::new().unwrap();
+    let project_b = temp_dir();
     let project_b_cwd = project_b.path().to_str().expect("temp path is utf-8").to_string();
 
     // --- Process 1: create two sessions under two different cwds. ---
@@ -1297,6 +1303,40 @@ async fn acp_binary_session_list_reports_per_session_cwd_updated_at_and_meta() {
     let _ = child.kill().await;
 }
 
+/// `session/new` records the resolved folder; a client that knows it by a symlink still finds the
+/// session, by either name.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_list_finds_a_session_by_a_symlink_to_its_folder() {
+    let home = temp_dir();
+    write_config(home.path(), "http://127.0.0.1:1");
+    let (folder, link, other) =
+        (home.path().join("folder"), home.path().join("link"), home.path().join("other"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let session_id = init_and_session(&mut stdin, &mut reader, link.to_str().unwrap()).await;
+    for (id, cwd, found) in [(10, &link, true), (11, &folder, true), (12, &other, false)] {
+        send(&mut stdin, id, "session/list", json!({ "cwd": cwd })).await;
+        let result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(id))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let ids: Vec<&str> = result["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .filter_map(|s| s["sessionId"].as_str())
+            .collect();
+        assert_eq!(ids.contains(&session_id.as_str()), found, "{}: {ids:?}", cwd.display());
+    }
+    let _ = child.kill().await;
+}
+
 /// Proves `session/list` with `cwd` omitted lists sessions across EVERY
 /// project folder on disk, not just the one derived from the calling
 /// process's own launch directory -- while `session/list` WITH `cwd` given
@@ -1311,16 +1351,16 @@ async fn acp_binary_session_list_without_cwd_spans_every_project() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // Two distinct PROCESS launch directories -- each becomes a distinct
     // on-disk project folder under ~/.drift/sessions/, since the project
     // name is derived from the process's own cwd, not the ACP session's
     // `cwd` field.
-    let project_a_dir = TempDir::new().unwrap();
+    let project_a_dir = temp_dir();
     let project_a_cwd = project_a_dir.path().to_str().expect("temp path is utf-8").to_string();
-    let project_b_dir = TempDir::new().unwrap();
+    let project_b_dir = temp_dir();
     let project_b_cwd = project_b_dir.path().to_str().expect("temp path is utf-8").to_string();
 
     // --- Process 1, launched from project A's directory: create session A. ---
@@ -1456,7 +1496,7 @@ async fn acp_binary_session_delete_removes_the_session_from_list_and_disk() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_persistent(home.path());
@@ -1598,7 +1638,7 @@ async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
 
     // 2. Isolated config pointing the binary at the mock (openai-compatible,
     //    non-streaming path — exercises generate_text's inline tool execution).
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // 3. Spawn the real binary and grab its stdio.
@@ -1729,7 +1769,7 @@ async fn acp_binary_deepseek_replays_reasoning_content_even_when_a_turn_had_none
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_deepseek_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -1830,7 +1870,7 @@ async fn deepseek_style_turn_carries_reasoning_content(
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     config_writer(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -1967,7 +2007,7 @@ async fn acp_delegate_uses_its_own_providers_requires_reasoning_content_not_the_
         .mount(&deleg_mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_deepseek_default_and_plain_deleg_provider_config(
         home.path(),
         &parent_mock.uri(),
@@ -2045,7 +2085,7 @@ async fn acp_binary_memory_add_session_scope_succeeds_on_first_prompt() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // Persistence must be enabled (default for spawn_drift_persistent_with_cwd)
@@ -2185,7 +2225,7 @@ async fn acp_binary_emits_tool_call_notifications() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -2295,7 +2335,7 @@ async fn acp_binary_honors_session_cancel() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -2433,7 +2473,7 @@ async fn acp_refusal_reports_usage_and_error_without_retry() {
         .expect(1)
         .mount(&mock)
         .await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
     let mut child = spawn_drift_streaming(home.path());
     let mut stdin = child.stdin.take().unwrap();
@@ -2483,7 +2523,7 @@ async fn acp_binary_streams_multiple_message_chunks() {
 
     // 2. Isolated config pointing the binary at the mock via anthropic-compatible.
     //    The compat client POSTs to {base_url}/messages, so base_url = mock_root/v1.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
 
     // 3. Spawn the real binary with --stream and grab its stdio.
@@ -2620,7 +2660,7 @@ async fn acp_binary_streaming_injects_stream_options_when_enabled() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_openai_compat_usage_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_streaming(home.path());
@@ -2692,7 +2732,7 @@ async fn acp_binary_streaming_omits_stream_options_by_default() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_streaming(home.path());
@@ -2791,7 +2831,7 @@ async fn acp_binary_retries_a_mid_stream_connection_drop_with_no_terminal_event(
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_streaming(home.path());
@@ -2873,7 +2913,7 @@ async fn acp_binary_exhausts_retries_and_surfaces_a_persistent_stream_ended_fail
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_streaming(home.path());
@@ -3004,7 +3044,7 @@ async fn acp_binary_compacts_and_retries_on_context_overflow() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_compaction_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -3114,7 +3154,7 @@ async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
 
     // A file the LLM will ask to read. Its content becomes the tool result that
     // gets fed back into cycle 2 — proving the tool ran *after* the grant.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let ask_file = home.path().join("ask_e2e.txt");
     std::fs::write(&ask_file, format!("{ASK_FILE_MARKER}\n")).unwrap();
     let ask_file_path = ask_file.to_str().expect("temp path is utf-8").to_string();
@@ -3256,7 +3296,7 @@ async fn acp_binary_cancel_during_permission_prompt_consumes_late_response() {
     // permission request id back to the client. The detached round-trip must
     // instead keep the receiver alive and consume that late answer silently.
     const MARKER: &str = "CANCEL_PERM_E2E_2b7c";
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let ask_file = home.path().join("cancel_perm.txt");
     std::fs::write(&ask_file, format!("{MARKER}\n")).unwrap();
     let ask_file_path = ask_file.to_str().expect("temp path is utf-8").to_string();
@@ -3523,7 +3563,7 @@ async fn acp_binary_ask_mode_prompts_for_web_fetch_non_streaming_stdio() {
     // No-workflow, non-streaming session: aisdk's `generate_text` pre-executes
     // the tool inline via the enforce policy, populating `tool_results`. Ask
     // mode must discard those and still prompt.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let mock = MockServer::start().await;
     let fetch_url = format!("{}/fetched", mock.uri());
     let arguments = json!({ "url": fetch_url }).to_string();
@@ -3565,7 +3605,7 @@ async fn acp_binary_ask_mode_prompts_for_web_fetch_streaming_stdio() {
     // The aggregated streaming response carries the `web_fetch` tool call; ask
     // mode must prompt before executing it — proving the fix runs on the
     // streaming dispatch too, not just the non-streaming one.
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let mock = MockServer::start().await;
     let fetch_url = format!("{}/fetched", mock.uri());
 
@@ -3615,7 +3655,7 @@ async fn acp_binary_ask_mode_prompts_for_web_fetch_streaming_stdio() {
 /// fetch actually executed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_schedule_wakeup_prompts_for_permission_gap_in_ask_mode() {
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let mock = MockServer::start().await;
     let fetch_url = format!("{}/fetched", mock.uri());
     let fetch_arguments = json!({ "url": fetch_url }).to_string();
@@ -3798,7 +3838,7 @@ async fn acp_binary_loads_persisted_session_across_processes() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
     let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
 
@@ -4051,7 +4091,7 @@ async fn acp_advertises_slash_commands_on_new_session() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -4132,7 +4172,7 @@ async fn acp_recent_command_lists_history_without_calling_llm() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -4182,7 +4222,7 @@ async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -4249,7 +4289,7 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
         .mount(&switched_mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &original_mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -4403,7 +4443,7 @@ async fn acp_delegate_tool_and_slash_command_send() {
         .mount(&deleg_mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_two_provider_config(home.path(), &parent_mock.uri(), &deleg_mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -4552,7 +4592,7 @@ async fn acp_delegate_inherits_the_parent_sessions_bypass_permission_mode() {
         .mount(&deleg_mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_two_provider_config_denying_shell_exec(
         home.path(),
         &parent_mock.uri(),
@@ -4654,7 +4694,7 @@ async fn acp_mark_then_compact_protects_message() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_compaction_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_persistent(home.path());
@@ -4747,7 +4787,7 @@ async fn acp_unmark_reexposes_message_to_compaction() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_compaction_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_persistent(home.path());
@@ -4832,13 +4872,13 @@ fn read_session_metadata(home: &std::path::Path, session_id: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_session_load_and_resume_never_change_the_original_cwd() {
     let mock = MockServer::start().await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
-    let original_cwd = TempDir::new().unwrap();
+    let original_cwd = temp_dir();
     let original_cwd_str =
         original_cwd.path().to_str().expect("original cwd temp path is utf-8").to_string();
-    let different_cwd = TempDir::new().unwrap();
+    let different_cwd = temp_dir();
     let different_cwd_str =
         different_cwd.path().to_str().expect("different cwd temp path is utf-8").to_string();
 
@@ -4944,7 +4984,7 @@ async fn acp_compaction_records_trajectory_event() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_compaction_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift_persistent(home.path());
@@ -5006,7 +5046,7 @@ async fn acp_initialize_reports_model_and_tools_in_meta() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -5050,7 +5090,7 @@ async fn acp_generation_timeout_without_plan_ends_turn() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_timeout_config(home.path(), &mock.uri(), 1);
 
     let mut child = spawn_drift(home.path());
@@ -5103,7 +5143,7 @@ async fn acp_generation_timeout_retries_while_plan_open_then_caps() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_timeout_config(home.path(), &mock.uri(), 1);
 
     let mut child = spawn_drift(home.path());
@@ -5146,11 +5186,11 @@ async fn acp_cwd_flag_restores_session_from_different_directory() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // A separate "project" dir that drift will treat as cwd via --cwd.
-    let project_dir = TempDir::new().unwrap();
+    let project_dir = temp_dir();
     let project_cwd = project_dir.path().to_str().expect("project temp path is utf-8").to_string();
 
     // --- Process 1: create + persist a session, run one prompt turn. ---
@@ -5283,16 +5323,16 @@ async fn acp_session_new_stores_under_the_requested_cwd_not_the_process_launch_c
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // The process's OWN launch directory ("A") -- distinct from the
     // directory the ACP `session/new` request will specify below ("B").
-    let process_cwd_dir = TempDir::new().unwrap();
+    let process_cwd_dir = temp_dir();
     let process_cwd =
         process_cwd_dir.path().to_str().expect("process cwd temp path is utf-8").to_string();
 
-    let requested_cwd_dir = TempDir::new().unwrap();
+    let requested_cwd_dir = temp_dir();
     let requested_cwd =
         requested_cwd_dir.path().to_str().expect("requested cwd temp path is utf-8").to_string();
 
@@ -5365,7 +5405,7 @@ async fn acp_binary_session_load_replays_the_full_conversation_history() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let session_id = {
@@ -5495,7 +5535,7 @@ async fn acp_binary_session_load_and_resume_report_session_metadata_via_meta() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let (session_id, project_cwd) = {
@@ -5640,7 +5680,7 @@ async fn acp_binary_session_resume_does_not_replay_history() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let session_id = {
@@ -5777,7 +5817,7 @@ async fn acp_session_flag_does_not_create_when_not_on_disk() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
     let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
 
@@ -5835,7 +5875,7 @@ async fn chat_binary_runs_one_turn_and_exits() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -5882,10 +5922,10 @@ async fn chat_session_persists_and_resume_shows_history() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
-    let project_dir = TempDir::new().unwrap();
+    let project_dir = temp_dir();
     let project_cwd = project_dir.path().to_str().expect("project temp path is utf-8").to_string();
 
     // --- Process 1: create a persistent session, run one turn. ---
@@ -5979,7 +6019,7 @@ async fn chat_binary_streams_deltas_without_buffering_full_reply() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -6026,7 +6066,7 @@ async fn chat_binary_prints_context_usage_after_turn() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -6073,7 +6113,7 @@ async fn chat_binary_separates_streamed_reply_from_usage_line() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -6161,7 +6201,7 @@ async fn chat_binary_never_glues_permission_prompt_to_other_output() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_ask_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -6232,11 +6272,11 @@ async fn acp_binary_skill_invocation_resolves_and_prompts_the_model() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     // Fixture plugin: skills/greet/SKILL.md with a distinctive marker.
-    let plugin_src = TempDir::new().unwrap();
+    let plugin_src = temp_dir();
     let skill_dir = plugin_src.path().join("skills").join("greet");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
@@ -6340,7 +6380,7 @@ async fn acp_binary_skill_invocation_unknown_plugin_errors_without_calling_llm()
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());
@@ -6418,7 +6458,7 @@ async fn acp_binary_bypass_mode_never_prompts_and_executes_directly() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "bypass");
 
     let mut child = spawn_drift(home.path());
@@ -6502,7 +6542,7 @@ async fn acp_binary_plan_mode_denies_mutating_call_without_prompting() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "plan");
 
     let mut child = spawn_drift(home.path());
@@ -6586,7 +6626,7 @@ async fn acp_binary_plan_mode_denies_mutating_call_without_prompting() {
 async fn acp_binary_plan_mode_auto_allows_a_non_mutating_call_without_prompting() {
     const PLAN_READ_MARKER: &str = "PLAN_MODE_E2E_READ_MARKER_6d21";
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     let plan_file = home.path().join("plan_e2e.txt");
     std::fs::write(&plan_file, format!("{PLAN_READ_MARKER}\n")).unwrap();
     let plan_file_path = plan_file.to_str().expect("temp path is utf-8").to_string();
@@ -6676,7 +6716,7 @@ async fn acp_binary_plan_mode_auto_allows_a_non_mutating_call_without_prompting(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_session_new_advertises_all_permission_modes() {
     let mock = MockServer::start().await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
 
     let mut child = spawn_drift(home.path());
@@ -6725,7 +6765,7 @@ async fn acp_binary_session_new_advertises_all_permission_modes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_set_session_mode_rejects_an_unknown_mode_id() {
     let mock = MockServer::start().await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
 
     let mut child = spawn_drift(home.path());
@@ -6794,7 +6834,7 @@ async fn acp_binary_set_session_mode_actually_changes_enforcement() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     // Server-wide default stays "ask"; the per-session override to "plan"
     // is what must actually change enforcement.
     write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
@@ -6894,7 +6934,7 @@ async fn acp_binary_mode_slash_command_actually_changes_enforcement() {
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
 
     let mut child = spawn_drift(home.path());
@@ -7006,7 +7046,7 @@ async fn acp_binary_set_session_mode_to_bypass_actually_skips_registry_static_de
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     // Server-wide default is "ask" with an empty allow list: `permission_mode()
     // == Ask` builds the registry's static policy via `classify_permission_set`
     // (no `*` injection, unlike `enforce`'s deny-list-only `permission_set`),
@@ -7120,7 +7160,7 @@ async fn acp_binary_auto_approve_mode_prompts_but_does_not_block_on_the_reply() 
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "auto_approve");
 
     let mut child = spawn_drift(home.path());
@@ -7221,7 +7261,7 @@ async fn acp_binary_set_session_mode_to_auto_approve_does_not_block_on_the_reply
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     // Server-wide default stays "ask"; the per-session override to
     // "auto_approve" is what must actually change enforcement.
     write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
@@ -7327,11 +7367,11 @@ async fn acp_binary_two_sessions_with_different_cwds_list_their_own_directory() 
     const MARKER_A: &str = "only_in_session_a.txt";
     const MARKER_B: &str = "only_in_session_b.txt";
 
-    let session_a_dir = TempDir::new().unwrap();
+    let session_a_dir = temp_dir();
     std::fs::write(session_a_dir.path().join(MARKER_A), b"a").unwrap();
     let session_a_cwd = session_a_dir.path().to_str().expect("temp path is utf-8").to_string();
 
-    let session_b_dir = TempDir::new().unwrap();
+    let session_b_dir = temp_dir();
     std::fs::write(session_b_dir.path().join(MARKER_B), b"b").unwrap();
     let session_b_cwd = session_b_dir.path().to_str().expect("temp path is utf-8").to_string();
 
@@ -7371,7 +7411,7 @@ async fn acp_binary_two_sessions_with_different_cwds_list_their_own_directory() 
         .mount(&mock)
         .await;
 
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config_with_permission_mode(home.path(), &mock.uri(), "bypass");
 
     let mut child = spawn_drift(home.path());
@@ -7490,7 +7530,7 @@ async fn acp_binary_session_set_model_is_answered_and_applies_to_the_next_prompt
         .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
         .mount(&mock)
         .await;
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     write_config(home.path(), &mock.uri());
 
     let mut child = spawn_drift(home.path());

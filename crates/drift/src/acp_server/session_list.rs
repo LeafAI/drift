@@ -91,6 +91,12 @@ impl AcpServer {
         epoch: ConnectionEpoch,
     ) {
         let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        // `session/new` records the resolved folder, so a client that names it through a symlink
+        // must find it too. Older sessions have the path as it was given.
+        let resolved_filter = match &req.cwd {
+            Some(cwd) => tokio::fs::canonicalize(cwd).await.ok(),
+            None => None,
+        };
         // Always scan every project on disk, `cwd` filter or not: since
         // `session/new` stores a session under the project folder derived
         // from ITS OWN requested `cwd` (see `SessionManager::
@@ -161,6 +167,7 @@ impl AcpServer {
 
                 if let Some(filter_cwd) = &req.cwd
                     && &session_cwd != filter_cwd
+                    && Some(&session_cwd) != resolved_filter.as_ref()
                 {
                     continue;
                 }

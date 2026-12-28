@@ -107,7 +107,8 @@ async fn play(mode: &str, calls: Vec<(&'static str, Value)>) -> Run {
         .respond_with(Script { calls })
         .mount(&mock)
         .await;
-    let home = TempDir::new().unwrap();
+    // Resolved, as drift reports it: the temporary directory of macOS is a symlink.
+    let home = TempDir::new_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let project = home.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(home.path().join(".drift")).unwrap();
