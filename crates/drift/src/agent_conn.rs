@@ -104,7 +104,7 @@ impl std::fmt::Debug for Secret {
 
 /// Build a proxy matcher for a peer connection. An explicit per-peer proxy URL
 /// overrides environment proxy variables for both `ws://` and `wss://` targets.
-fn proxy_matcher(proxy: Option<&str>) -> Matcher {
+pub(crate) fn proxy_matcher(proxy: Option<&str>) -> Matcher {
     match proxy {
         Some(url) => Matcher::builder().http(url).https(url).build(),
         None => Matcher::from_env(),
@@ -113,7 +113,7 @@ fn proxy_matcher(proxy: Option<&str>) -> Matcher {
 
 /// A WebSocket uses the same proxy policy as HTTPS/HTTP requests. HTTP CONNECT
 /// tunnels the connection; TLS still authenticates the destination, not the proxy.
-async fn peer_tcp(
+pub(crate) async fn peer_tcp(
     uri: &tokio_tungstenite::tungstenite::http::Uri,
     matcher: &Matcher,
 ) -> Result<TcpStream, &'static str> {

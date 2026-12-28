@@ -96,6 +96,39 @@ fn next_session_id(now: &chrono::DateTime<chrono::Local>) -> String {
     }
 }
 
+/// [`next_session_id`] for every process that keeps its sessions under `base_dir`: two that make
+/// a session in the same second would otherwise give both the same id, and one set of files. The
+/// last id given is in a locked file there. `None` if that file cannot be used.
+fn shared_session_id(
+    base_dir: &std::path::Path,
+    now: impl FnOnce() -> chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    use std::io::{Read, Seek, Write};
+    let dir = base_dir.join("sessions");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".last-id"))
+        .ok()?;
+    file.lock().ok()?;
+    let mut last = String::new();
+    file.read_to_string(&mut last).ok()?;
+    // Read under the lock, so that a later id is never for an earlier second.
+    let second = now().format("%Y%m%d%H%M%S").to_string();
+    let id = match last.trim().split_once('-') {
+        Some((s, n)) if s == second => format!("{second}-{}", n.parse::<u32>().ok()? + 1),
+        None if last.trim() == second => format!("{second}-1"),
+        _ => second,
+    };
+    file.set_len(0).ok()?;
+    file.rewind().ok()?;
+    file.write_all(id.as_bytes()).ok()?;
+    Some(id)
+}
+
 /// Condition guarding a session's auto-nudge. New variants extend the set of
 /// recognized `/nudge` conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,8 +592,21 @@ impl SessionManager {
         }
     }
 
-    pub async fn create_session(&self, name: String) -> Session {
+    /// A session with an id that no other process has been given.
+    fn new_session(&self, name: String) -> Session {
         let mut session = Session::new(name);
+        if let Some(id) = self
+            .persistence
+            .as_ref()
+            .and_then(|config| shared_session_id(&config.base_dir, chrono::Local::now))
+        {
+            session.id = SessionId(id);
+        }
+        session
+    }
+
+    pub async fn create_session(&self, name: String) -> Session {
+        let mut session = self.new_session(name);
         self.setup_persistence(&mut session);
 
         let id = session.id.clone();
@@ -581,7 +627,7 @@ impl SessionManager {
     /// session's actual storage location, only its recorded metadata
     /// field, which is the root cause `setup_persistence_for_cwd` fixes.
     pub async fn create_session_for_cwd(&self, name: String, cwd: std::path::PathBuf) -> Session {
-        let mut session = Session::new(name);
+        let mut session = self.new_session(name);
         session.cwd = Some(cwd.clone());
         self.setup_persistence_for_cwd(&mut session, &cwd);
 
@@ -601,7 +647,7 @@ impl SessionManager {
         workflow: WorkflowDefinition,
         cwd: std::path::PathBuf,
     ) -> Session {
-        let mut session = Session::new(name).with_workflow(workflow);
+        let mut session = self.new_session(name).with_workflow(workflow);
         session.cwd = Some(cwd.clone());
         self.setup_persistence_for_cwd(&mut session, &cwd);
 
@@ -710,7 +756,7 @@ impl SessionManager {
         name: String,
         workflow: WorkflowDefinition,
     ) -> Session {
-        let mut session = Session::new(name).with_workflow(workflow);
+        let mut session = self.new_session(name).with_workflow(workflow);
         self.setup_persistence(&mut session);
 
         let id = session.id.clone();
@@ -2562,6 +2608,27 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_that_share_a_directory_are_never_given_one_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+        let second = now.format("%Y%m%d%H%M%S").to_string();
+        // Nothing but the directory is shared between the callers, as between processes.
+        let mut ids: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| shared_session_id(dir.path(), || now).unwrap()))
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 8, "{ids:?}");
+        assert!(ids.contains(&second) && ids.contains(&format!("{second}-7")), "{ids:?}");
+        let later = now + chrono::Duration::seconds(1);
+        let next = shared_session_id(dir.path(), || later).unwrap();
+        assert_eq!(next, later.format("%Y%m%d%H%M%S").to_string());
+    }
 
     // ---- restoring and creating under one id ---------------------------------------
 
