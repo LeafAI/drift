@@ -2,8 +2,8 @@
 
 use crate::{Tool, ToolError, resolve_path};
 use drift_core::SessionContext;
-use drift_core::permissions::Permission;
-use std::io::Read;
+use drift_core::permissions::{Permission, PermissionSet};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,63 +63,10 @@ impl Tool for ShellExecTool {
         input: &serde_json::Value,
         ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let command = input["command"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'command' field".into()))?;
-
-        if command.trim().is_empty() {
-            return Err(Box::new(ToolError::InvalidInput("command must not be empty".into())));
-        }
-
         let timeout = Duration::from_secs(
             input["timeout_secs"].as_u64().filter(|&s| s > 0).unwrap_or(DEFAULT_TIMEOUT_SECS),
         );
-
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            // Explicitly close stdin rather than letting it default to
-            // inherit. drift's own ACP transport reads JSON-RPC from its
-            // stdin; if the child (or a subprocess it spawns, e.g. a test
-            // runner that probes/reads stdin) inherited that same fd, it
-            // would race drift's own stdin reader for bytes off the same
-            // pipe, corrupting the JSON-RPC stream and killing the whole
-            // session. No shell command drift runs needs interactive input.
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(ref path) = ctx.path_override {
-            cmd.env("PATH", path);
-        }
-        if let Some(cwd) = input["cwd"].as_str() {
-            // An explicit "cwd" input is user/model intent: resolve it
-            // against the session's own cwd (never the process cwd) and set
-            // it as-is, even if invalid -- an invalid explicit cwd should
-            // surface as a command spawn error, not be silently ignored.
-            cmd.current_dir(resolve_path(ctx, cwd));
-        } else if ctx.cwd.is_dir() {
-            cmd.current_dir(&ctx.cwd);
-        } else {
-            // The session's own cwd was deleted, moved, or never existed, so
-            // the child `sh` would inherit it and fail at init with a getcwd
-            // error. Fall back to a directory that exists so the command
-            // runs cleanly.
-            let fallback = dirs::home_dir()
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| std::path::PathBuf::from("/"));
-            cmd.current_dir(fallback);
-        }
-        // Put the child in its own process group so a timeout can signal the
-        // whole group (the command plus any subprocesses it spawned).
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ToolError::ExecutionError(format!("failed to execute command: {}", e)))?;
+        let mut child = spawn(input, ctx)?;
 
         // Drain stdout/stderr on dedicated threads so a large output stream can
         // never deadlock the child against a full pipe buffer.
@@ -182,6 +129,144 @@ impl Tool for ShellExecTool {
             "exit_code": status.code()
         }))
     }
+
+    /// With a sink the command is one that is watched: each line it prints is given to the sink and
+    /// not kept, and it has no time limit. The caller stops it through [`crate::cancel`].
+    fn execute_with_progress(
+        &self,
+        input: &serde_json::Value,
+        permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        progress: Option<crate::ProgressSink<'_>>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        match progress {
+            Some(sink) => stream(spawn(input, ctx)?, sink),
+            None => self.execute_with_permissions(input, permissions, ctx),
+        }
+    }
+}
+
+/// Starts the command of `input` in a process group of its own.
+fn spawn(input: &serde_json::Value, ctx: &SessionContext) -> Result<Child, ToolError> {
+    let command = input["command"]
+        .as_str()
+        .ok_or_else(|| ToolError::InvalidInput("missing 'command' field".into()))?;
+    if command.trim().is_empty() {
+        return Err(ToolError::InvalidInput("command must not be empty".into()));
+    }
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        // Explicitly close stdin rather than letting it default to
+        // inherit. drift's own ACP transport reads JSON-RPC from its
+        // stdin; if the child (or a subprocess it spawns, e.g. a test
+        // runner that probes/reads stdin) inherited that same fd, it
+        // would race drift's own stdin reader for bytes off the same
+        // pipe, corrupting the JSON-RPC stream and killing the whole
+        // session. No shell command drift runs needs interactive input.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ref path) = ctx.path_override {
+        cmd.env("PATH", path);
+    }
+    if let Some(cwd) = input["cwd"].as_str() {
+        // An explicit "cwd" input is user/model intent: resolve it
+        // against the session's own cwd (never the process cwd) and set
+        // it as-is, even if invalid -- an invalid explicit cwd should
+        // surface as a command spawn error, not be silently ignored.
+        cmd.current_dir(resolve_path(ctx, cwd));
+    } else if ctx.cwd.is_dir() {
+        cmd.current_dir(&ctx.cwd);
+    } else {
+        // The session's own cwd was deleted, moved, or never existed, so
+        // the child `sh` would inherit it and fail at init with a getcwd
+        // error. Fall back to a directory that exists so the command
+        // runs cleanly.
+        let fallback = dirs::home_dir()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        cmd.current_dir(fallback);
+    }
+    // Put the child in its own process group so a timeout can signal the
+    // whole group (the command plus any subprocesses it spawned).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    cmd.spawn().map_err(|e| ToolError::ExecutionError(format!("failed to execute command: {}", e)))
+}
+
+/// A longer line is given to the sink in pieces.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+/// How much of the end of a watched command's stderr is kept.
+const STDERR_TAIL_BYTES: usize = 4096;
+
+fn stream(
+    mut child: Child,
+    sink: crate::ProgressSink<'_>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    thread::scope(|scope| {
+        let lines = scope.spawn(move || {
+            let mut reader = BufReader::new(stdout?);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.by_ref().take(MAX_LINE_BYTES).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => return None::<()>,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line);
+                        let text = text.trim_end_matches(['\n', '\r']);
+                        if !text.trim().is_empty() {
+                            sink(text.into());
+                        }
+                    }
+                }
+            }
+        });
+        let errors = scope.spawn(move || {
+            let mut tail = Vec::new();
+            let Some(mut pipe) = stderr else { return tail };
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk)
+                && n > 0
+            {
+                tail.extend_from_slice(&chunk[..n]);
+                let extra = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                tail.drain(..extra);
+            }
+            tail
+        });
+        // The output may outlive the shell: something it started can still hold the pipe.
+        let mut status = None;
+        while status.is_none() || !lines.is_finished() || !errors.is_finished() {
+            if crate::cancel::is_cancelled() {
+                kill_child(&mut child);
+                let _ = child.wait();
+                return Err(ToolError::ExecutionError("command cancelled".to_string()).into());
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(done) => status = done,
+                    Err(e) => {
+                        kill_child(&mut child);
+                        return Err(ToolError::ExecutionError(format!(
+                            "failed to wait on command: {e}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(serde_json::json!({
+            "stderr": String::from_utf8_lossy(&errors.join().unwrap_or_default()),
+            "exit_code": status.and_then(|s| s.code()),
+        }))
+    })
 }
 
 /// Kills a timed-out child. On Unix, signals the child's whole process group
@@ -204,6 +289,44 @@ fn kill_child(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watched_command_gives_its_lines_as_they_come_and_can_be_stopped() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raise = flag.clone();
+        let sink = |v: serde_json::Value| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(v.as_str().unwrap().to_string());
+            if seen.len() == 2 {
+                raise.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let _scope = crate::cancel::enter(flag);
+        let began = Instant::now();
+        let input =
+            serde_json::json!({"command": "echo one; echo; echo two; sleep 30; echo three"});
+        let result =
+            ShellExecTool.execute_with_progress(&input, None, &SessionContext::test(), Some(&sink));
+        assert!(result.is_err() && began.elapsed() < Duration::from_secs(20));
+        assert_eq!(*seen.lock().unwrap(), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_watched_command_that_ends_gives_its_code_and_the_end_of_its_stderr() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let sink = |v: serde_json::Value| seen.lock().unwrap().push(v);
+        let input = serde_json::json!({
+            "command": "printf 'no newline'; yes | head -c 9000 >&2; echo END >&2; exit 3"
+        });
+        let result = ShellExecTool
+            .execute_with_progress(&input, None, &SessionContext::test(), Some(&sink))
+            .unwrap();
+        assert_eq!(result["exit_code"], 3);
+        let stderr = result["stderr"].as_str().unwrap();
+        assert!(stderr.ends_with("END\n") && stderr.len() <= STDERR_TAIL_BYTES);
+        assert_eq!(*seen.lock().unwrap(), ["no newline"]);
+    }
 
     #[test]
     fn test_shell_exec_name() {

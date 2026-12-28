@@ -1480,6 +1480,7 @@ dependencies = [
  "ipnet",
  "libc",
  "rcgen",
+ "regex",
  "reqwest 0.12.28",
  "rpassword",
  "rustls-pki-types",

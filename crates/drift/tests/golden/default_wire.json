@@ -97,6 +97,7 @@
             "session_list",
             "shell_exec",
             "skill",
+            "task_stop",
             "web_crawl",
             "web_download",
             "web_fetch"
@@ -701,6 +702,7 @@
             "session_list",
             "shell_exec",
             "skill",
+            "task_stop",
             "web_crawl",
             "web_download",
             "web_fetch"
@@ -1789,6 +1791,7 @@
             "session_list",
             "shell_exec",
             "skill",
+            "task_stop",
             "web_crawl",
             "web_download",
             "web_fetch"
@@ -2730,6 +2733,7 @@
             "session_list",
             "shell_exec",
             "skill",
+            "task_stop",
             "web_crawl",
             "web_download",
             "web_fetch"

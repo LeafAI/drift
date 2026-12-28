@@ -264,6 +264,35 @@ All 18 built-in tools implement the `drift_tools::Tool` trait. Each tool has a `
 | `web_fetch` | Fetch content from a URL |
 | `web_download` | Download a file from a URL |
 
+### Background tasks and emitters
+
+`background: true` on `shell_exec`, `script_exec` or `code_exec` returns a task id at once and adds the result to the conversation
+when the task ends. With `emitter: true` (`shell_exec` and `code_exec`) it also sends what the program prints while it runs:
+
+```json
+{ "command": "tail -n0 -F build.log", "emitter": true, "until": "BUILD (OK|FAILED)" }
+```
+
+| Argument | Meaning |
+|---|---|
+| `emitter` | Send each printed line, or each `text()` of a script. Implies `background`. |
+| `until` | A regular expression. The first line that matches ends the task and is sent at once. |
+| `emit_every_secs` | The least time between two messages; 60 by default. |
+| `timeout_secs` | Ends the task. An emitter has no limit unless this is given. |
+
+Lines are collected for up to 10 seconds and sent together. Silence wakes nobody. A busy agent gets a message at its next step, and
+until it has seen that one, further lines wait and join the next. Each message says that it is data and not an instruction from the
+user. Only 8 KB of a message are shown; the rest is in a file that the message names.
+
+The last message says why the task ended: the condition was met, it exited (with its code and the end of its stderr), or it reached
+its time limit. A program should flush every line: many buffer their output when it is not a terminal (`grep --line-buffered`,
+`python3 -u`).
+
+**Stopping one.** `/task` lists tasks and `/task cancel <id>` stops one; the agent is told, but not woken. The agent can stop a task
+of its own session with `task_stop`. Either way the command and all it started are killed, and what was not sent is dropped. Emitters
+also stop when their session is closed or drift exits. The agent is told which ones at its next turn, and nothing is started again
+by itself.
+
 ### Which tools the model is shown
 
 Every tool's definition is sent with every request. `tools.mode: compact` in `~/.drift/config.yaml` sends the tools most work

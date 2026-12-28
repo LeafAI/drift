@@ -302,6 +302,11 @@ impl AcpServer {
         }
         for (name, description, schema) in [
             (
+                drift_tools::TASK_STOP_TOOL_NAME,
+                drift_tools::task_stop_tool_description(),
+                drift_tools::task_stop_tool_schema(),
+            ),
+            (
                 drift_tools::SESSION_LIST_TOOL_NAME,
                 drift_tools::session_list_tool_description(),
                 drift_tools::session_list_tool_schema(),

@@ -379,7 +379,7 @@ pub(crate) async fn run(
     source: &str,
     tool_names: &[String],
 ) -> Result<CodeOutput, String> {
-    run_within(ctx, source, tool_names, Duration::from_secs(drift_tools::MAX_SECONDS)).await
+    run_within(ctx, source, tool_names, Duration::from_secs(drift_tools::MAX_SECONDS), None).await
 }
 
 /// How long a foreground `code_exec` call may run: the `timeout_secs` it asks for when that is
@@ -396,12 +396,13 @@ pub(crate) fn foreground_budget(arguments: &serde_json::Value) -> Duration {
 /// Runs `source` and returns what it printed and returned, within `budget`. Never panics and never
 /// runs past the budget: a script that loops forever is stopped by the deadline. A foreground call
 /// keeps the 120 seconds; a background one may ask for more. The cap on tool calls is the same
-/// either way.
+/// either way. With `emit`, what the script prints goes there and is not kept.
 pub(crate) async fn run_within(
     ctx: &CallContext,
     source: &str,
     tool_names: &[String],
     budget: Duration,
+    emit: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> Result<CodeOutput, String> {
     let stmts = ScriptParser::allowing_top_level_return().parse(source).map_err(|e| {
         crate::code_exec_hints::with_hint(format!("could not parse the script: {e}"))
@@ -422,9 +423,13 @@ pub(crate) async fn run_within(
     );
     let sink = printed.clone();
     let text: NativeFn = Arc::new(move |args| {
-        let sink = sink.clone();
+        let (sink, emit) = (sink.clone(), emit.clone());
         Box::pin(async move {
             let piece = args.first().map(display).unwrap_or_default();
+            if let Some(emit) = emit {
+                let _ = emit.send(piece).await; // closed: the emitter is over
+                return DriftValue::Undefined;
+            }
             if let Ok(mut p) = sink.lock() {
                 p.push(&piece);
             }
@@ -1154,12 +1159,12 @@ mod tests {
         let ctx = context(None, None, true);
         // A loop that makes no tool call, so only the time limit can end it.
         let began = Instant::now();
-        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(1))
+        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(1), None)
             .await
             .unwrap_err();
         assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
         assert!(err.contains("stopped after 1 seconds"), "{err}");
-        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(2))
+        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(2), None)
             .await
             .unwrap_err();
         assert!(err.contains("stopped after 2 seconds"), "names the limit it was given: {err}");
