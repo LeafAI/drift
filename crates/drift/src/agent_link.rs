@@ -43,6 +43,10 @@ struct InProcessConnection {
 
 #[async_trait]
 impl LinkConnection for InProcessConnection {
+    fn mark_local(&mut self) {
+        self.epoch.mark_local();
+    }
+
     fn bind_lifetime(&mut self, revoked: drift_core::agent_link::AuthorizationExpiry) {
         Arc::get_mut(&mut self.epoch).expect("epoch is unique before run").revoked = Some(revoked);
     }

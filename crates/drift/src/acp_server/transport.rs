@@ -21,6 +21,7 @@ impl AcpServer {
         // up (see [`ConnectionRegistry`]'s doc comment) since the process
         // exits when this connection ends.
         let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::default());
+        epoch.mark_local();
 
         // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
         // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe

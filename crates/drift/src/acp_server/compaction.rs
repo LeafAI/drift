@@ -197,12 +197,13 @@ impl AcpServer {
                     "keep_recent": keep,
                 }),
             );
-            let outcome = drift_tools::hooks_engine::run_hooks_with_path(
+            let outcome = drift_tools::hooks_engine::run_hooks_in(
                 &state.hooks,
                 HookEvent::PreCompact,
                 "",
                 &input,
                 state.resolved_path.as_deref(),
+                state.session_manager.session_env(session_id),
             )
             .await;
             if !matches!(outcome.decision, HookDecision::None) {
@@ -303,12 +304,13 @@ impl AcpServer {
                     "message_count": new_count,
                 }),
             );
-            drift_tools::hooks_engine::run_hooks_with_path(
+            drift_tools::hooks_engine::run_hooks_in(
                 &state.hooks,
                 HookEvent::PostCompact,
                 "",
                 &input,
                 state.resolved_path.as_deref(),
+                state.session_manager.session_env(session_id),
             )
             .await;
         }

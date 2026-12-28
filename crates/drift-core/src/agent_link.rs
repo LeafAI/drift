@@ -56,6 +56,9 @@ pub trait LinkConnection: Send {
     /// Called before run. Links without detached work need no additional cleanup.
     fn bind_lifetime(&mut self, _revoked: AuthorizationExpiry) {}
 
+    /// Called before run for a client on this machine that needed no login.
+    fn mark_local(&mut self) {}
+
     /// Serves the connection until either side ends it.
     ///
     /// The caller may drop this future before it finishes -- when the login

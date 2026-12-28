@@ -4,7 +4,8 @@
 //! `--attach` that process is no agent: it relays each line to the daemon's WebSocket and each
 //! message back, unread. The sessions, the configuration, the vault and the tools are the daemon's.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -21,6 +22,9 @@ use crate::acp_resume::{Resume, write_line};
 /// Where the daemon of the packaged service listens.
 pub(crate) const DEFAULT_TARGET: &str = "127.0.0.1:8765";
 
+/// Where the variables for a session travel, in the `_meta` of the request that opens it.
+pub(crate) const ENV_META_KEY: &str = "cc.leafai/env";
+
 /// The daemon's `--listen-secret`, when it has one. Not an option: arguments are seen by everyone.
 const SECRET_VAR: &str = "DRIFT_ATTACH_SECRET";
 
@@ -28,7 +32,50 @@ const SECRET_VAR: &str = "DRIFT_ATTACH_SECRET";
 const CONNECT: Duration = Duration::from_secs(20);
 const CLOSE: Duration = Duration::from_secs(5);
 
-pub(crate) async fn run(target: &str, session: Option<String>) -> Result<(), String> {
+/// This process's variables that `patterns` name: a name, or the start of one followed by `*`.
+pub(crate) fn environment(patterns: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let patterns: Vec<&str> = patterns.iter().map(|p| p.trim()).collect();
+    if patterns.contains(&"*") {
+        return Err("--attach-env: name what to pass; `*` would pass every variable".to_string());
+    }
+    let named = |name: &str| {
+        patterns.iter().any(|p| match p.strip_suffix('*') {
+            Some(start) => name.starts_with(start),
+            None => name == *p,
+        })
+    };
+    Ok(std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(name, _)| named(name))
+        .collect())
+}
+
+/// The line with `env` put into a request that opens a session.
+fn with_env<'a>(line: &'a str, env: &BTreeMap<String, String>) -> Cow<'a, str> {
+    if env.is_empty() {
+        return line.into();
+    }
+    let Ok(mut request) = serde_json::from_str::<Value>(line) else { return line.into() };
+    let opens = matches!(
+        request["method"].as_str(),
+        Some("session/new" | "session/load" | "session/resume")
+    );
+    let Some(params) = request["params"].as_object_mut().filter(|_| opens) else {
+        return line.into();
+    };
+    let meta = params.entry("_meta").or_insert_with(|| Value::Object(Default::default()));
+    if !meta.is_object() {
+        *meta = Value::Object(Default::default());
+    }
+    meta[ENV_META_KEY] = serde_json::json!(env);
+    request.to_string().into()
+}
+
+pub(crate) async fn run(
+    target: &str,
+    session: Option<String>,
+    env: BTreeMap<String, String>,
+) -> Result<(), String> {
     let secret = std::env::var(SECRET_VAR).ok().filter(|s| !s.is_empty());
     let uri = endpoint(target, secret.as_deref())?;
     let ws = tokio::time::timeout(CONNECT, connect(&uri))
@@ -37,11 +84,15 @@ pub(crate) async fn run(target: &str, session: Option<String>) -> Result<(), Str
     tracing::info!("attached to the daemon at {}", shown(&uri));
     let (sink, stream) = ws.split();
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    relay(&Resume::new(session), stdin, tokio::io::stdout(), sink, stream).await
+    relay(&Resume::new(session), &env, stdin, tokio::io::stdout(), sink, stream).await
 }
 
 /// The WebSocket address of `target`: `host:port`, or a `ws://` or `wss://` URL.
 fn endpoint(target: &str, secret: Option<&str>) -> Result<Uri, String> {
+    if target == "acp" {
+        // `drift --attach acp`: the option took the command for its address.
+        return Err("--attach before `acp` needs `=`: --attach=127.0.0.1:8765".to_string());
+    }
     let url = if target.contains("://") { target.to_string() } else { format!("ws://{target}") };
     let parsed = url::Url::parse(&url).map_err(|e| format!("--attach: not an address: {e}"))?;
     if !matches!(parsed.scheme(), "ws" | "wss") || parsed.host_str().is_none() {
@@ -110,6 +161,7 @@ async fn connect(
 /// Relays until the input ends, which is a success, or the daemon goes away, which is not.
 async fn relay<R, W, Si, St>(
     resume: &Resume,
+    env: &BTreeMap<String, String>,
     input: R,
     mut output: W,
     mut sink: Si,
@@ -133,7 +185,8 @@ where
                 if let Some(id) = request_id(text) {
                     unanswered.send_modify(|ids| _ = ids.insert(id));
                 }
-                let text = resume.to_agent(text).into_owned();
+                let text = with_env(text, env);
+                let text = resume.to_agent(&text).into_owned();
                 sink.send(Message::Text(text.into())).await.map_err(|e| gone(&e.to_string()))?;
             }
         }
@@ -213,6 +266,21 @@ mod tests {
         assert!(to("10.0.0.2:8765", Some("s")).unwrap_err().contains("clear text"));
         assert!(to("ws://host.example/acp?token=s", None).is_err());
         assert!(to("10.0.0.2:8765", None).is_ok(), "without a secret it is the daemon's choice");
+    }
+
+    #[test]
+    fn only_requests_that_open_a_session_carry_the_variables() {
+        let env = BTreeMap::from([("A".to_string(), "1".to_string())]);
+        for method in ["session/new", "session/load", "session/resume"] {
+            let line = format!(r#"{{"id":1,"method":"{method}","params":{{"_meta":{{"x":2}}}}}}"#);
+            let sent: Value = serde_json::from_str(&with_env(&line, &env)).unwrap();
+            assert_eq!(sent["params"]["_meta"], serde_json::json!({"x": 2, ENV_META_KEY: env}));
+        }
+        let prompt = r#"{"id":2,"method":"session/prompt","params":{}}"#;
+        assert_eq!(with_env(prompt, &env), prompt);
+        assert!(environment(&["*".to_string()]).is_err());
+        assert!(environment(&["PAT*".to_string()]).unwrap().contains_key("PATH"));
+        assert!(environment(&["PAT".to_string()]).unwrap().is_empty());
     }
 
     #[test]

@@ -324,6 +324,7 @@ impl AcpServer {
                 .await
         };
 
+        Self::take_session_env(&state, &session.id, req.meta.as_ref(), &epoch);
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory. Tool
@@ -509,6 +510,8 @@ impl AcpServer {
             return;
         }
 
+        let id = DriftSessionId(raw_id.clone());
+        Self::take_session_env(&state, &id, req.meta.as_ref(), &epoch);
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let mut meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
@@ -563,6 +566,36 @@ impl AcpServer {
         Self::replay_session_history(&state, &session_id, &connection, page).await;
     }
 
+    /// Gives the session the variables that came with a request for it (`drift acp --attach-env`).
+    fn take_session_env(
+        state: &ServerState,
+        id: &DriftSessionId,
+        meta: Option<&serde_json::Map<String, serde_json::Value>>,
+        epoch: &ConnectionEpoch,
+    ) {
+        let Some(given) = meta.and_then(|m| m.get(crate::acp_attach::ENV_META_KEY)) else {
+            return;
+        };
+        if !epoch.is_local() {
+            tracing::warn!(
+                "session {}: variables are taken only from a client on this machine without a login",
+                id.0
+            );
+            return;
+        }
+        let env = given
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !name.is_empty() && !name.contains(['=', '\0']))
+            .filter_map(|(name, value)| {
+                let value = value.as_str().filter(|v| !v.contains('\0'))?;
+                Some((name.clone(), value.to_string()))
+            })
+            .collect();
+        state.session_manager.set_session_env(id, epoch.id(), env);
+    }
+
     /// Returns whether a session with `raw_id` can be loaded: it is already in
     /// memory, or it could be restored from disk. Restoring brings it into
     /// memory as a side effect, but an unknown ID is never created here — that
@@ -609,6 +642,8 @@ impl AcpServer {
                 .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
             return;
         }
+        let id = DriftSessionId(raw_id.clone());
+        Self::take_session_env(&state, &id, req.meta.as_ref(), &epoch);
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let _ = responder

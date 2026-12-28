@@ -2159,3 +2159,107 @@ fn drift_attach(home: &std::path::Path, addr: &str, session: &str) -> Child {
         .spawn()
         .unwrap()
 }
+
+/// Variables reach the commands of the session they were given to, and are kept nowhere.
+#[tokio::test]
+async fn attach_env_is_for_one_session_and_is_never_written_down() {
+    const TOKEN: &str = "s3cr3t-task-token";
+    const REVERSED: &str = "nekot-ksat-t3rc3s";
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    let ask = tool_call_completion_body(
+        "call-1",
+        "shell_exec",
+        r#"{"command":"printf 'got[%s][%s]' \"$MULTICA_TOKEN\" \"$NOT_NAMED\" | rev"}"#,
+    );
+    for turn in 0..2 {
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ask.clone()))
+            .up_to_n_times(1)
+            .with_priority(turn * 2 + 1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body("done")))
+            .up_to_n_times(1)
+            .with_priority(turn * 2 + 2)
+            .mount(&mock)
+            .await;
+    }
+    write_config(home.path(), &mock.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let log = std::fs::File::create(home.path().join("daemon-stderr.log")).unwrap();
+    let _daemon = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "trace", "acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("MULTICA_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_port(&addr).await;
+
+    // What one client's turn shows: with the variables, then without.
+    for given in [true, false] {
+        let own = tempfile::tempdir().unwrap();
+        let mut bridge = Command::new(env!("CARGO_BIN_EXE_drift"));
+        // Options before the command, as a launcher writes them.
+        bridge.arg(format!("--attach={addr}"));
+        if given {
+            bridge.args(["--attach-env", "MULTICA_*"]);
+        }
+        let mut bridge = bridge
+            .arg("acp")
+            .env("HOME", own.path())
+            .env("USERPROFILE", own.path())
+            .env("MULTICA_TOKEN", TOKEN)
+            .env("NOT_NAMED", "other")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = bridge.stdin.take().unwrap();
+        let mut reader = BufReader::new(bridge.stdout.take().unwrap());
+        let reply = |id: i64| move |v: &Value| (v["id"] == json!(id)).then(|| v.clone());
+        send_stdio(&mut stdin, 1, "session/new", json!({"cwd": own.path(), "mcpServers": []}))
+            .await;
+        let new: Value = read_until_stdio(&mut reader, reply(1)).await;
+        let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+        send_stdio(
+            &mut stdin,
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]}),
+        )
+        .await;
+        let mut seen = String::new();
+        let _: Value = read_until_stdio(&mut reader, |v| {
+            seen.push_str(&v.to_string());
+            (v["id"] == json!(2)).then(|| v.clone())
+        })
+        .await;
+        let want = if given { format!("][]{REVERSED}[tog") } else { "][][tog".to_string() };
+        assert!(seen.contains(&want), "given {given}: {seen}");
+        drop(stdin);
+        assert!(exit_of(bridge).await.success());
+    }
+
+    let mut files = vec![home.path().to_path_buf()];
+    let mut read = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            read += 1;
+            assert!(!String::from_utf8_lossy(&bytes).contains(TOKEN), "{}", path.display());
+        }
+    }
+    assert!(read > 3, "nothing was looked at");
+}

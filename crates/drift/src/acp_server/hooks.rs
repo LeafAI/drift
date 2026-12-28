@@ -90,12 +90,13 @@ pub(super) async fn run_post_tool_use_hook(
         "tool_response": result.content,
         "is_error": result.is_error,
     });
-    let outcome = drift_tools::hooks_engine::run_hooks_with_path(
+    let outcome = drift_tools::hooks_engine::run_hooks_in(
         hooks,
         HookEvent::PostToolUse,
         &result.name,
         &input,
         ctx.path_override.as_deref(),
+        ctx.env(),
     )
     .await;
     if outcome.additional_context.is_empty() {

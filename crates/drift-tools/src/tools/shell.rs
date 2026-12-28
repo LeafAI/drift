@@ -170,6 +170,7 @@ fn spawn(input: &serde_json::Value, ctx: &SessionContext) -> Result<Child, ToolE
     if let Some(ref path) = ctx.path_override {
         cmd.env("PATH", path);
     }
+    cmd.envs(ctx.env().iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = input["cwd"].as_str() {
         // An explicit "cwd" input is user/model intent: resolve it
         // against the session's own cwd (never the process cwd) and set
