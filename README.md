@@ -236,6 +236,11 @@ drift acp --attach wss://host.example/acp      # or any other
 `--session <id>` works the same with and without `--attach`: the client's first `session/new` resumes that session and is sent
 its history; later ones make new sessions, and an unknown id is an error. A resumed session keeps the folder it was made in.
 
+When the relay ends, or is killed, its session ends as it would with `drift acp` itself: the running turn, background
+commands, wake-ups and delegations stop, and the session stays on disk to be resumed. This is so even
+while another client, such as a web page, is watching: it can go on with the session from there. A session that was already
+open elsewhere when the relay loaded or resumed it is only left, and goes on.
+
 A launcher that sets variables for its agent, such as a task's token, can hand them on to that session:
 
 ```sh

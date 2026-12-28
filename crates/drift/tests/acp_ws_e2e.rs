@@ -2263,3 +2263,125 @@ async fn attach_env_is_for_one_session_and_is_never_written_down() {
     }
     assert!(read > 3, "nothing was looked at");
 }
+
+/// Answers by the last message: a prompt starts the work it names, all else is just answered.
+fn work(request: &wiremock::Request) -> ResponseTemplate {
+    let body: Value = request.body_json().unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    let text = last["content"].to_string();
+    let command = text.split("RUN<").nth(1).and_then(|t| t.split('>').next());
+    let answer = match command {
+        Some(command) if last["role"] == "user" && !text.contains("delegate [") => {
+            let (touch, name) = (command.split('|').next().unwrap(), command);
+            let run = format!("touch {touch}.started; sleep 3; touch {touch}.finished");
+            let (tool, args) = match name.split('|').nth(1).unwrap() {
+                "turn" => ("shell_exec", json!({"command": run})),
+                "background" => ("shell_exec", json!({"command": run, "background": true})),
+                _ => ("delegate", json!({"prompt": format!("RUN<{touch}|turn>")})),
+            };
+            tool_call_completion_body("call-1", tool, &args.to_string())
+        }
+        _ => chat_completion_body("ok"),
+    };
+    ResponseTemplate::new(200).set_body_json(answer)
+}
+
+/// Killing the relay ends its session with all its work, as killing `drift acp` would, even
+/// while another client watches; one that was open elsewhere first goes on.
+#[tokio::test]
+async fn a_session_ends_with_the_attached_client_that_launched_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(work)
+        .mount(&mock)
+        .await;
+    write_config(home.path(), &mock.uri());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.path().join(".drift/config.yaml"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"permissions:\n  mode: bypass\n"))
+        .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    // Saves its sessions, unlike the daemon of the other tests.
+    let _daemon = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_ws_server(&addr).await;
+    let cwd = home.path().to_str().unwrap().to_string();
+    let reply = |id: i64| move |v: &Value| (v["id"] == json!(id)).then(|| v.clone());
+    let open = |id: &str| json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+    let prompt = |id: &str, text: String| json!({"sessionId": id, "prompt": [{"type": "text", "text": text}]});
+
+    for (case, kind, watched, joined) in [
+        ("alone", "background", false, false),
+        ("watched", "background", true, false),
+        ("turn", "turn", true, false),
+        ("delegate", "delegate", true, false),
+        ("joined", "background", true, true),
+    ] {
+        let mut web = connect_ws(&addr).await;
+        let mut relay = spawn_attach(home.path(), &addr, &[]);
+        let mut stdin = relay.stdin.take().unwrap();
+        let mut reader = BufReader::new(relay.stdout.take().unwrap());
+        let new = json!({"cwd": cwd, "mcpServers": []});
+        let session = if joined {
+            let made = session_rpc(&mut web, 1, "session/new", new).await;
+            let id = made["result"]["sessionId"].as_str().unwrap().to_string();
+            send_stdio(&mut stdin, 1, "session/load", open(&id)).await;
+            let loaded: Value = read_until_stdio(&mut reader, reply(1)).await;
+            assert!(loaded["error"].is_null(), "{case}: {loaded}");
+            id
+        } else {
+            send_stdio(&mut stdin, 1, "session/new", new).await;
+            let made: Value = read_until_stdio(&mut reader, reply(1)).await;
+            made["result"]["sessionId"].as_str().unwrap().to_string()
+        };
+        if watched && !joined {
+            let loaded = session_rpc(&mut web, 1, "session/load", open(&session)).await;
+            assert!(loaded["error"].is_null(), "{case}: {loaded}");
+        }
+        let mark = home.path().join(case);
+        let text = format!("RUN<{}|{kind}>", mark.display());
+        send_stdio(&mut stdin, 2, "session/prompt", prompt(&session, text)).await;
+        let started = mark.with_extension("started");
+        for _ in 0..200 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(started.exists(), "{case}: the command never ran");
+        relay.kill().await.unwrap();
+
+        // The next one may come at once, before the work has stopped.
+        let mut next = spawn_attach(home.path(), &addr, &[]);
+        let mut stdin = next.stdin.take().unwrap();
+        let mut reader = BufReader::new(next.stdout.take().unwrap());
+        for (id, method, params) in [
+            (1, "session/resume", open(&session)),
+            (2, "session/prompt", prompt(&session, "hello".to_string())),
+        ] {
+            send_stdio(&mut stdin, id, method, params).await;
+            let done: Value = read_until_stdio(&mut reader, reply(id)).await;
+            assert!(done["error"].is_null(), "{case} {method}: {done}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert_eq!(mark.with_extension("finished").exists(), joined, "{case}");
+        next.kill().await.unwrap();
+
+        // What was watching can go on with it, once it has closed.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let said = session_rpc(&mut web, 3, "session/prompt", prompt(&session, "hi".into())).await;
+        assert_eq!(said["result"]["stopReason"], "end_turn", "{case}: {said}");
+    }
+}

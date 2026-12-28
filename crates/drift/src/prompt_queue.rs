@@ -51,6 +51,7 @@ pub struct Freeze {
 impl Drop for Freeze {
     fn drop(&mut self) {
         self.queues.0.queues.lock().unwrap_or_else(|p| p.into_inner()).frozen.remove(&self.session);
+        self.queues.0.changed.notify_waiters();
     }
 }
 
@@ -210,6 +211,19 @@ impl PromptQueues {
         }
         self.0.changed.notify_waiters();
         Ok(Freeze { queues: self.clone(), session: session.to_string() })
+    }
+
+    /// Waits until the session is not being closed.
+    pub async fn thawed(&self, session: &str) {
+        loop {
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.0.queues.lock().unwrap_or_else(|p| p.into_inner()).frozen.contains(session) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn clear(&self, session: &str) -> usize {

@@ -30,19 +30,58 @@ impl AcpServer {
         }
         let lifecycle_lock = state.session_manager.turn_guard(&session_id).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
+        Self::end_session(&state, &session_id, "close").await;
+        let _ = responder.respond(CloseSessionResponse::new());
+    }
+
+    /// Ends a session with the client that launched it, whoever else is watching.
+    pub(super) async fn end_launched_session(state: &ServerState, session_id: &DriftSessionId) {
+        // A delegation belongs to its parent session.
+        if state.session_manager.delegation_session_ids().await.contains(session_id) {
+            return;
+        }
+        // Someone else is closing it already. Whoever opens it now waits until this is over.
+        let Ok(_freeze) = state.connections.prompts.freeze(&session_id.0) else { return };
+        if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
+            token.cancel();
+        }
+        let lifecycle_lock = state.session_manager.turn_guard(session_id).await;
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        Self::stop_session_work(state, session_id).await;
+        // A launcher that opened it just before the freeze goes on with it.
+        if !state.connections.has_launcher(&session_id.0) {
+            Self::end_session(state, session_id, "close").await;
+        }
+    }
+
+    /// Stops the background tasks, wake-ups and delegations of a session, and those of its
+    /// delegations.
+    async fn stop_session_work(state: &ServerState, session_id: &DriftSessionId) {
+        let mut sessions = vec![session_id.clone()];
+        while let Some(id) = sessions.pop() {
+            for delegation in state.session_manager.list_delegations(&id).await {
+                // One that has finished has nothing to stop.
+                let _ = state.session_manager.cancel_delegation(&id, &delegation.id).await;
+                sessions.push(delegation.sub_session_id);
+            }
+            state.session_manager.cancel_all_background_tasks(&id).await;
+        }
+    }
+
+    /// Takes a session, whose turn guard the caller holds, out of memory with all it was running.
+    async fn end_session(state: &ServerState, session_id: &DriftSessionId, reason: &str) {
         state.connections.prompts.clear(&session_id.0);
-        run_session_end_hook(&state.hooks, &session_id, "close").await;
+        run_session_end_hook(&state.hooks, session_id, reason).await;
         // Background commands and scripts belong to the session: with it gone there is nobody to
         // report to, and a command left running would go on unseen.
-        state.session_manager.cancel_all_background_tasks(&session_id).await;
-        if let Err(e) = state.session_manager.close_session(&session_id).await {
+        state.session_manager.cancel_all_background_tasks(session_id).await;
+        if let Err(e) = state.session_manager.close_session(session_id).await {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
         state.permissions.remove(&session_id.0).await;
         state.connections.remove_session(&session_id.0).await;
         state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
-        let _ = responder.respond(CloseSessionResponse::new());
     }
 
     /// Handles `session/list`.
