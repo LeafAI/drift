@@ -362,13 +362,18 @@ fn with_stderr(head: String, stderr: &str) -> String {
     if stderr.is_empty() { head } else { format!("{head}\nstderr:\n{stderr}") }
 }
 
-fn spawn_child(argv: &[String], cwd: &std::path::Path) -> std::io::Result<Child> {
+fn spawn_child(
+    argv: &[String],
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+) -> std::io::Result<Child> {
     let Some((program, args)) = argv.split_first() else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command given"));
     };
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -560,7 +565,7 @@ async fn start(ctx: &InputContext, argv: Vec<String>, host: Arc<dyn InputHost>) 
     if let Some(reason) = crate::background_exec::refusal(running, ctx.max_tasks) {
         return format!("Cannot start `{command_line}`: {reason}");
     }
-    let child = match spawn_child(&argv, &ctx.cwd) {
+    let child = match spawn_child(&argv, &ctx.cwd, &ctx.sessions.session_env(&ctx.session_id)) {
         Ok(child) => child,
         Err(e) => return format!("Could not start `{command_line}`: {e}"),
     };

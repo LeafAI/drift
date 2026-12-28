@@ -74,12 +74,17 @@ pub fn init(level: &str, target: Target) -> Result<(), Box<dyn std::error::Error
     });
     let to_file = (!system || !system_log::KEEPS_EVERYTHING)
         .then(|| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ToFile));
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::LevelFilter::from_level(max))
-        .with(to_system)
-        .with(to_file);
+    let subscriber = tracing_subscriber::registry().with(levels(max)).with(to_system).with(to_file);
     tracing::subscriber::set_global_default(subscriber)?;
     Ok(())
+}
+
+/// `max` for everything but the ACP library, which logs whole messages below INFO: a request
+/// can carry a session's variables, and those are never written down.
+fn levels(max: Level) -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new()
+        .with_default(max)
+        .with_target("agent_client_protocol", max.min(Level::INFO))
 }
 
 /// Sets the global fallback log path used when no session is active.

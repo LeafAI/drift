@@ -21,6 +21,7 @@ pub mod policy;
 pub mod project;
 pub mod replay;
 pub mod session;
+mod session_env;
 pub mod storage;
 pub mod web_app;
 pub mod web_gate;
@@ -48,6 +49,7 @@ pub use session::{
     LoadOutcome, NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session,
     SessionBrief, SessionManager, SessionTokenUsage, ToolCatalog,
 };
+pub use session_env::SessionEnv;
 pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
@@ -111,6 +113,13 @@ pub struct SessionContext {
     /// applied to spawned child processes (`shell_exec`, etc.) without mutating
     /// global process environment state.
     pub path_override: Option<std::ffi::OsString>,
+}
+
+impl SessionContext {
+    /// The variables that processes started for this session get, from its client.
+    pub fn env(&self) -> SessionEnv {
+        self.session_manager.as_ref().map(|m| m.session_env(&self.session_id)).unwrap_or_default()
+    }
 }
 
 // Manual `Debug`: `SessionManager` does not implement it (it holds live

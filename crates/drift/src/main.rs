@@ -13,6 +13,7 @@ pub mod agent_link;
 pub mod agent_oauth;
 pub mod agent_peers;
 pub mod agents;
+mod argv;
 pub(crate) mod background_exec;
 #[cfg(feature = "chat")]
 pub mod chat;
@@ -458,6 +459,13 @@ pub(crate) struct AcpArgs {
     )]
     attach: Option<String>,
 
+    /// With `--attach`: variables of this process to give the session, so that
+    /// the daemon's commands for it see them. Names, or starts of names
+    /// followed by `*`, such as `MULTICA_*,TMPDIR`. They are kept in the
+    /// daemon's memory only, and dropped when this process ends.
+    #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "attach")]
+    attach_env: Vec<String>,
+
     /// Shared secret for the WebSocket transport. When set, clients must
     /// connect with `?token=<value>` in the URL query or the upgrade is
     /// rejected with HTTP 401. When omitted, no authentication is required.
@@ -570,7 +578,8 @@ fn main() {
     // The worker confines the whole process, which only covers threads started afterwards, so it
     // runs before the async runtime is built.
     #[cfg(feature = "multiuser")]
-    if let Some(Commands::Worker(args)) = Cli::parse().command {
+    if let Ok(Cli { command: Some(Commands::Worker(args)), .. }) = argv::parse(std::env::args_os())
+    {
         std::process::exit(worker::run_if_requested(Some(args)).unwrap_or(0));
     }
 
@@ -615,7 +624,7 @@ fn main() {
 }
 
 async fn run_main() -> Result<(), Box<dyn Error>> {
-    let cli = Cli::parse();
+    let cli: Cli = argv::parse(std::env::args_os()).unwrap_or_else(|e| e.exit());
 
     // Logs go to files or the system log, never stderr —
     // stderr is part of the ACP stdio channel and any output there leaks into
@@ -966,7 +975,12 @@ async fn build_acp_server(
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     // Nothing of this process's own is set up: no configuration is read and no vault opened.
     if let Some(target) = &args.attach {
-        return Ok(acp_attach::run(target, args.session.clone()).await?);
+        return Ok(acp_attach::run(
+            target,
+            args.session.clone(),
+            acp_attach::environment(&args.attach_env)?,
+        )
+        .await?);
     }
     // If `--cwd` is provided, switch to it before anything else so that
     // `derive_project_name()` (used to scope session storage on disk) resolves
@@ -2005,6 +2019,47 @@ async fn run_sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    fn parsed(line: &str) -> Result<super::Cli, clap::Error> {
+        super::argv::parse(line.split(' ').map(std::ffi::OsString::from))
+    }
+
+    fn acp(line: &str) -> super::AcpArgs {
+        match parsed(line).unwrap_or_else(|e| panic!("{line}: {e}")).command {
+            Some(super::Commands::Acp(args)) => args,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_options_mean_the_same_on_either_side_of_the_command() {
+        for line in [
+            "drift --attach=h:1 --attach-env A acp --attach-env B",
+            "drift --attach-env A acp --attach=h:1 --attach-env B",
+            "drift --attach --attach-env A,B acp --attach h:1",
+            "drift acp --attach h:1 --attach-env A --attach-env B",
+        ] {
+            let args = acp(line);
+            assert_eq!(args.attach.as_deref(), Some("h:1"), "{line}");
+            assert_eq!(args.attach_env, ["A", "B"], "{line}");
+        }
+        let args = acp("drift -p one --log-level debug --stream -mx acp -p two");
+        assert_eq!((args.provider.as_deref(), args.model.as_deref()), (Some("two"), Some("x")));
+        assert!(args.stream);
+        assert_eq!(acp("drift -p one acp").provider.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn what_cannot_go_together_cannot_across_the_command_either() {
+        for line in [
+            "drift -p one acp --attach",
+            "drift --attach=h:1 acp -p one",
+            "drift --attach-env A acp",
+            "drift acp --session a --session b",
+        ] {
+            assert!(parsed(line).is_err(), "{line}");
+        }
+    }
+
     #[test]
     fn test_cli_parsing() {
         let cli = super::Cli::parse_from(["drift", "--log-level", "debug"]);

@@ -150,6 +150,18 @@ pub async fn run_hooks_with_path(
     input: &serde_json::Value,
     path_override: Option<&std::ffi::OsStr>,
 ) -> HookOutcome {
+    run_hooks_in(config, event, matcher_value, input, path_override, Default::default()).await
+}
+
+/// [`run_hooks_with_path`] for a session, whose variables each hook gets too.
+pub async fn run_hooks_in(
+    config: &HooksConfig,
+    event: HookEvent,
+    matcher_value: &str,
+    input: &serde_json::Value,
+    path_override: Option<&std::ffi::OsStr>,
+    env: drift_core::SessionEnv,
+) -> HookOutcome {
     let groups = config.groups_for(event);
     if groups.is_empty() {
         return HookOutcome::default();
@@ -170,9 +182,11 @@ pub async fn run_hooks_with_path(
             let timeout = handler.timeout.map(Duration::from_secs).unwrap_or(DEFAULT_HOOK_TIMEOUT);
             let input_bytes = input_bytes.clone();
             let path_override = path_override.map(std::ffi::OsStr::to_os_string);
+            let env = env.clone();
             handles.push(tokio::spawn(async move {
                 let outcome =
-                    run_one_hook(&command, &input_bytes, timeout, path_override.as_deref()).await;
+                    run_one_hook(&command, &input_bytes, timeout, path_override.as_deref(), &env)
+                        .await;
                 SingleHookResult { command, outcome }
             }));
         }
@@ -207,6 +221,7 @@ async fn run_one_hook(
     input: &[u8],
     timeout: Duration,
     path_override: Option<&std::ffi::OsStr>,
+    env: &[(String, String)],
 ) -> RawHookOutcome {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -218,6 +233,7 @@ async fn run_one_hook(
     if let Some(path) = path_override {
         cmd.env("PATH", path);
     }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return RawHookOutcome::SpawnFailed { error: e.to_string() },

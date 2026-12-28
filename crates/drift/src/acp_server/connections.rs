@@ -39,6 +39,10 @@ pub(crate) struct ConnectionMeta {
     /// This connection's identity to the approval broker. One per connection,
     /// however many sessions it attaches to.
     pub(super) channel: drift_approval::ChannelId,
+    /// The client is on this machine and has no login: it may give a session variables.
+    local: AtomicBool,
+    /// Tells this connection from every other, for what goes when it does.
+    id: u64,
 }
 
 impl Default for ConnectionMeta {
@@ -57,6 +61,11 @@ impl ConnectionMeta {
             trusted_local: false,
             revoked: None,
             channel: drift_approval::ChannelId::fresh(),
+            local: AtomicBool::new(false),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -64,6 +73,18 @@ impl ConnectionMeta {
     #[cfg(feature = "zulip")]
     pub(crate) fn new_trusted_local() -> Self {
         Self { trusted_local: true, ..Self::new(None) }
+    }
+
+    pub(crate) fn mark_local(&self) {
+        self.local.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.local.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn is_trusted_local(&self) -> bool {
@@ -481,5 +502,6 @@ impl AcpServer {
     /// `AcpServer::` functions.
     pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
         state.connections.remove_epoch(epoch).await;
+        state.session_manager.drop_env_given_by(epoch.id());
     }
 }

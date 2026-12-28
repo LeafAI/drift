@@ -635,6 +635,9 @@ where
     .boxed()
     .shared();
     agent.bind_lifetime(session_ended.clone());
+    if owner.is_none() && crate::ws_access::is_loopback(&SocketAddr::new(client.ip, 0)) {
+        agent.mark_local();
+    }
 
     let result = tokio::select! {
         biased;

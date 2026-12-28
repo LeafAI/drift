@@ -184,12 +184,13 @@ impl AcpServer {
             let mut args = tool_call.arguments.clone();
 
             if let Some(hooks) = hooks {
-                let pre_outcome = drift_tools::hooks_engine::run_hooks_with_path(
+                let pre_outcome = drift_tools::hooks_engine::run_hooks_in(
                     hooks,
                     HookEvent::PreToolUse,
                     &tool_call.name,
                     &pre_tool_use_input(&session_context, &tool_call.name, &args, &tool_call.id),
                     session_context.path_override.as_deref(),
+                    session_context.env(),
                 )
                 .await;
                 match pre_outcome.decision {

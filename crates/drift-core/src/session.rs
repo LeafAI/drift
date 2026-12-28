@@ -408,6 +408,8 @@ pub struct SessionManager {
     /// The tool list of each session with `tools.mode: compact`. Runtime-only: a restarted process
     /// makes a new one.
     tool_catalogs: Arc<std::sync::Mutex<HashMap<SessionId, ToolCatalog>>>,
+    /// See [`crate::session_env`]. Runtime-only.
+    envs: Arc<crate::session_env::SessionEnvs>,
 }
 
 /// What a session's model was shown of its tools, fixed when the session first asked it.
@@ -426,6 +428,20 @@ pub struct ToolCatalog {
 impl SessionManager {
     fn catalogs(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, ToolCatalog>> {
         self.tool_catalogs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The variables `giver`, a connection, gave the session. They replace any it had.
+    pub fn set_session_env(&self, id: &SessionId, giver: u64, env: Vec<(String, String)>) {
+        self.envs.set(id, giver, env);
+    }
+
+    pub fn session_env(&self, id: &SessionId) -> crate::SessionEnv {
+        self.envs.get(id)
+    }
+
+    /// Forgets what a connection gave, when it closes.
+    pub fn drop_env_given_by(&self, giver: u64) {
+        self.envs.remove_given_by(giver);
     }
 
     pub fn tool_catalog(&self, id: &SessionId) -> Option<ToolCatalog> {
@@ -498,6 +514,7 @@ impl SessionManager {
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
             pending_followups: Arc::default(),
             tool_catalogs: Arc::default(),
+            envs: Arc::default(),
         }
     }
 
@@ -518,6 +535,7 @@ impl SessionManager {
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
             pending_followups: Arc::default(),
             tool_catalogs: Arc::default(),
+            envs: Arc::default(),
         }
     }
 
@@ -713,6 +731,7 @@ impl SessionManager {
         let mut session = Session::with_id(id.to_string(), name);
         // Set before the session is published, so no listing can see it unmarked.
         session.parent_id = Some(parent_id.clone());
+        self.envs.inherit(parent_id, &session.id);
 
         let parent_session_dir = {
             let sessions = self.sessions.read().await;
@@ -918,6 +937,7 @@ impl SessionManager {
     /// [`delete_persisted_session`](Self::delete_persisted_session) for that.
     pub async fn delete_session(&self, id: &SessionId) -> Result<(), CoreError> {
         self.set_tool_catalog(id, None);
+        self.envs.remove(id);
         let mut sessions = self.sessions.write().await;
         sessions
             .remove(id)
@@ -2206,6 +2226,7 @@ impl SessionManager {
     /// [`restore_session`](Self::restore_session).
     pub async fn close_session(&self, id: &SessionId) -> Result<(), CoreError> {
         self.set_tool_catalog(id, None);
+        self.envs.remove(id);
         let persist_guard = self.persist_guard(id).await;
         let _held = persist_guard.lock().await;
 
@@ -2601,6 +2622,7 @@ impl Clone for SessionManager {
             persist_locks: Arc::clone(&self.persist_locks),
             pending_followups: Arc::clone(&self.pending_followups),
             tool_catalogs: Arc::clone(&self.tool_catalogs),
+            envs: Arc::clone(&self.envs),
         }
     }
 }
@@ -2608,6 +2630,22 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn variables_go_to_one_session_and_its_children_until_their_giver_leaves() {
+        let m = SessionManager::new();
+        let (a, b) = (m.create_session("a".into()).await, m.create_session("b".into()).await);
+        m.set_session_env(&a.id, 7, vec![("K".into(), "v".into())]);
+        let child = SessionId(format!("{}-1", a.id.0));
+        m.create_delegation_session(&a.id, &child.0, "child".into()).await;
+        assert_eq!(m.session_env(&a.id).len(), 1);
+        assert_eq!(m.session_env(&child).len(), 1);
+        assert!(m.session_env(&b.id).is_empty());
+        m.drop_env_given_by(8);
+        assert_eq!(m.session_env(&a.id).len(), 1);
+        m.drop_env_given_by(7);
+        assert!(m.session_env(&a.id).is_empty() && m.session_env(&child).is_empty());
+    }
 
     #[test]
     fn processes_that_share_a_directory_are_never_given_one_id() {

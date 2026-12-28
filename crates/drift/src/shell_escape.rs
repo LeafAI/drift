@@ -79,6 +79,7 @@ pub(crate) async fn run_shell_escape_acp(
     if let Some(ref path) = ctx.path_override {
         cmd.env("PATH", path);
     }
+    cmd.envs(ctx.env().iter().map(|(k, v)| (k, v)));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
