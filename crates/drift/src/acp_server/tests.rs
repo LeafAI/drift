@@ -50,6 +50,7 @@ mod sessions;
 mod special_tools;
 mod spill;
 mod system_prompt;
+mod tool_catalog;
 mod tool_execution;
 mod tool_timeouts;
 mod turn;

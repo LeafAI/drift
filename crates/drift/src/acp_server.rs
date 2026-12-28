@@ -25,6 +25,7 @@ mod sessions;
 mod special_tools;
 mod spill;
 mod system_prompt;
+mod tool_catalog;
 mod tool_execution;
 mod tool_updates;
 mod transport;
@@ -328,9 +329,13 @@ pub struct ServerState {
 impl ServerState {
     /// The active agent's system prompt as a new session should start with it: the agent's own text,
     /// plus the section that tells the model about `code_exec`, but only when that tool is offered
-    /// (`code_mode`), so a prompt never points at a tool the model does not have.
+    /// (`code_mode`) and in the model's list, so a prompt never points at a tool the model does not
+    /// see.
     pub(crate) fn base_system_prompt(&self) -> String {
-        if self.config.code_mode_enabled() {
+        let tools = &self.config.tools;
+        let listed = !tools.is_compact()
+            || tools.always.iter().any(|t| t == drift_tools::CODE_EXEC_TOOL_NAME);
+        if self.config.code_mode_enabled() && listed {
             drift_tools::with_code_exec_guidance(&self.system_prompt)
         } else {
             self.system_prompt.clone()

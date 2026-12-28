@@ -46,7 +46,7 @@ pub use project::{
 pub use replay::ProviderReplay;
 pub use session::{
     LoadOutcome, NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session,
-    SessionBrief, SessionManager, SessionTokenUsage,
+    SessionBrief, SessionManager, SessionTokenUsage, ToolCatalog,
 };
 pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};

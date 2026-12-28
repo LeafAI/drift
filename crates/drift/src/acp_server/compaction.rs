@@ -22,7 +22,7 @@ impl AcpServer {
         Self::maybe_proactively_compact(state, session_id, usage_sink).await;
 
         let ctx = Self::make_session_context(state, session_id).await;
-        let tool_list = Self::build_llm_tool_list(state, None, ctx).await;
+        let tool_list = Self::offered_tools(state, session_id, ctx).await;
         let mut messages = state.session_manager.messages_for_generation(session_id).await?;
 
         let mut last_err = match Self::call_provider_logged(
@@ -281,6 +281,9 @@ impl AcpServer {
         {
             tracing::warn!("Failed to record compaction event for session {}: {}", session_id.0, e);
         }
+        // What the model was told of tools that came later may be gone with the summarized messages.
+        // The conversation is new to the provider's cache now, so the tool list can be made anew.
+        state.session_manager.set_tool_catalog(session_id, None);
         Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
 
         // `PostCompact` hooks: fired after the compacted history has been
