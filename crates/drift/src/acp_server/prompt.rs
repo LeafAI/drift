@@ -163,11 +163,8 @@ impl AcpServer {
             Self::ensure_system_message(&state, &session_id).await;
         }
 
-        // Route tracing for this turn into the session's own drift.log so logs
-        // never reach stderr (part of the ACP stdio channel).
-        crate::log_writer::set_session_log(
-            state.session_manager.session_log_path(&session_id).await,
-        );
+        // The session is loaded: from here on this turn logs to its own drift.log.
+        crate::log_writer::locate(state.session_manager.session_log_path(&session_id).await);
 
         // Intercept `/skill:<plugin>:<skill>`, `/cmd:<plugin>:<command>`, and
         // `/agent:<plugin>:<agent>` BEFORE the built-in slash-command parser
@@ -464,7 +461,7 @@ impl AcpServer {
         // `broadcast_session_update`'s doc for why.
         let notify_state = state.clone();
         let notify_raw_id = raw_id.clone();
-        let notify_handle = tokio::spawn(async move {
+        let notify_handle = crate::log_writer::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let chunk = ContentChunk::new(create_text_content_block(msg));
                 broadcast_session_update(
@@ -493,7 +490,7 @@ impl AcpServer {
             tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
         let usage_state = state.clone();
         let usage_raw_id = raw_id.clone();
-        let usage_handle = tokio::spawn(async move {
+        let usage_handle = crate::log_writer::spawn(async move {
             while let Some(notification) = usage_rx.recv().await {
                 broadcast_session_update(&usage_state, &usage_raw_id, notification.update).await;
             }

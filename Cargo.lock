@@ -1451,6 +1451,7 @@ dependencies = [
  "aisdk",
  "async-trait",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "clap",
  "constant_time_eq 0.5.0",

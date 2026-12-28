@@ -297,7 +297,7 @@ impl AcpServer {
             let call_timeout = Self::effective_tool_timeout(default_timeout, &tool_args);
             let client_invoker_opt = client_invoker.clone();
 
-            let handle = tokio::spawn(async move {
+            let handle = crate::log_writer::spawn(async move {
                 let tool_name_inner = tool_name.clone();
                 let tool_id_inner = tool_id.clone();
 
@@ -382,7 +382,7 @@ impl AcpServer {
                     let _raise_on_drop = drift_tools::cancel::RaiseOnDrop(abandoned.clone());
                     let result = tokio::time::timeout(
                         call_timeout,
-                        tokio::task::spawn_blocking(move || {
+                        crate::log_writer::spawn_blocking(move || {
                             let _cancel_scope = drift_tools::cancel::enter(abandoned);
                             if registry_for_blocking.get(&tool_name_blocking).is_none() {
                                 return ToolResult {

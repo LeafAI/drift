@@ -219,7 +219,8 @@ impl AcpServer {
         req: ScheduledWakeup,
         registration: Option<WakeupTaskRegistration>,
     ) {
-        tokio::spawn(async move {
+        let manager = state.session_manager.clone();
+        crate::log_writer::spawn_for(manager, session_id.clone(), async move {
             // Update the real next-fire target for the Web scheduler. Recurring
             // chains reuse this progress cell on each new sleep cycle.
             if let Some(reg) = &registration {

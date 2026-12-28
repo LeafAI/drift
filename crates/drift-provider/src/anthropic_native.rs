@@ -217,14 +217,14 @@ impl AnthropicNativeClient {
             builder = builder.danger_accept_invalid_certs(true);
         }
         if let Some(ref url) = self.http_proxy {
-            tracing::info!("Using HTTP proxy: {url}");
+            tracing::info!("Using HTTP proxy: {}", crate::without_login(url));
             let proxy = reqwest::Proxy::http(url).map_err(|e| {
                 DriftProviderError::InitializationError(format!("bad http_proxy URL: {e}"))
             })?;
             builder = builder.proxy(proxy);
         }
         if let Some(ref url) = self.https_proxy {
-            tracing::info!("Using HTTPS proxy: {url}");
+            tracing::info!("Using HTTPS proxy: {}", crate::without_login(url));
             let proxy = reqwest::Proxy::https(url).map_err(|e| {
                 DriftProviderError::InitializationError(format!("bad https_proxy URL: {e}"))
             })?;

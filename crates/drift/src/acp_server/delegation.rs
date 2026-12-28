@@ -32,7 +32,8 @@ impl AcpServer {
         session_id: DriftSessionId,
         delay: Duration,
     ) {
-        tokio::spawn(async move {
+        let manager = state.session_manager.clone();
+        crate::log_writer::spawn_for(manager, session_id.clone(), async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -199,7 +200,8 @@ impl AcpServer {
         mut mailbox_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
         queue: drift_core::delegation::DelegationQueue,
     ) {
-        tokio::spawn(async move {
+        let manager = state.session_manager.clone();
+        crate::log_writer::spawn_for(manager, sub_id.clone(), async move {
             // Stagger each delegation's very first generation by its own
             // ordinal: several delegations started back-to-back (e.g. two
             // `delegate` tool calls in the same turn, or the model firing

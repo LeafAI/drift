@@ -15,6 +15,11 @@ fn main() {
     println!("cargo:rustc-env=DRIFT_GIT_SHA={git_sha}");
     println!("cargo:rustc-env=DRIFT_BUILD_TIME={build_time}");
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cc::Build::new().file("src/os_log.c").compile("drift_os_log");
+    }
+    println!("cargo:rerun-if-changed=src/os_log.c");
+
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads");
 }

@@ -113,7 +113,7 @@ impl AcpServer {
                 let mgr = state.session_manager.clone();
                 let sid = session_id.clone();
                 let forward_to = original_sink.clone();
-                let handle = tokio::spawn(async move {
+                let handle = crate::log_writer::spawn(async move {
                     let mut seq: u64 = 0;
                     while let Some(delta) = interposer_rx.recv().await {
                         seq += 1;
