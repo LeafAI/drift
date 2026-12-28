@@ -34,30 +34,38 @@ impl AcpServer {
         let _ = responder.respond(CloseSessionResponse::new());
     }
 
-    /// Ends the session of a client that has gone, unless another client is watching it.
-    pub(super) async fn end_unwatched_session(state: &ServerState, session_id: &DriftSessionId) {
-        let watched = async || !state.connections.fanout(&session_id.0).await.is_empty();
-        if watched().await
-            || state.session_manager.delegation_session_ids().await.contains(session_id)
-        {
+    /// Ends a session with the client that launched it, whoever else is watching.
+    pub(super) async fn end_launched_session(state: &ServerState, session_id: &DriftSessionId) {
+        // A delegation belongs to its parent session.
+        if state.session_manager.delegation_session_ids().await.contains(session_id) {
             return;
         }
+        // Someone else is closing it already. Whoever opens it now waits until this is over.
         let Ok(_freeze) = state.connections.prompts.freeze(&session_id.0) else { return };
-        // A turn that no connection owns, such as one a wake-up started, is stopped too.
         if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
             token.cancel();
         }
         let lifecycle_lock = state.session_manager.turn_guard(session_id).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
-        // The next client may have resumed it while this one's work was stopping.
-        if watched().await {
-            return;
+        Self::stop_session_work(state, session_id).await;
+        // A launcher that opened it just before the freeze goes on with it.
+        if !state.connections.has_launcher(&session_id.0) {
+            Self::end_session(state, session_id, "close").await;
         }
-        for delegation in state.session_manager.list_delegations(session_id).await {
-            // One that has finished has nothing to stop.
-            let _ = state.session_manager.cancel_delegation(session_id, &delegation.id).await;
+    }
+
+    /// Stops the background tasks, wake-ups and delegations of a session, and those of its
+    /// delegations.
+    async fn stop_session_work(state: &ServerState, session_id: &DriftSessionId) {
+        let mut sessions = vec![session_id.clone()];
+        while let Some(id) = sessions.pop() {
+            for delegation in state.session_manager.list_delegations(&id).await {
+                // One that has finished has nothing to stop.
+                let _ = state.session_manager.cancel_delegation(&id, &delegation.id).await;
+                sessions.push(delegation.sub_session_id);
+            }
+            state.session_manager.cancel_all_background_tasks(&id).await;
         }
-        Self::end_session(state, session_id, "close").await;
     }
 
     /// Takes a session, whose turn guard the caller holds, out of memory with all it was running.

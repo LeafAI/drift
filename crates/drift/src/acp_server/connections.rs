@@ -43,8 +43,6 @@ pub(crate) struct ConnectionMeta {
     local: AtomicBool,
     /// Tells this connection from every other, for what goes when it does.
     id: u64,
-    /// The sessions that end when this connection does.
-    ending: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Default for ConnectionMeta {
@@ -64,7 +62,6 @@ impl ConnectionMeta {
             revoked: None,
             channel: drift_approval::ChannelId::fresh(),
             local: AtomicBool::new(false),
-            ending: Default::default(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -84,14 +81,6 @@ impl ConnectionMeta {
 
     pub(crate) fn is_local(&self) -> bool {
         self.local.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn end_with_me(&self, session_id: &str) {
-        self.ending.lock().unwrap_or_else(|p| p.into_inner()).insert(session_id.to_string());
-    }
-
-    fn take_ending(&self) -> std::collections::BTreeSet<String> {
-        std::mem::take(&mut self.ending.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -169,6 +158,9 @@ pub struct ConnectionRegistry {
     pub(super) inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
     pub(super) shared: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     pub(crate) prompts: crate::prompt_queue::PromptQueues,
+    /// The connections that a session ends with, by [`ConnectionMeta::id`]: it ends when the last
+    /// of them does. A session that is not here outlives its connections.
+    launchers: Arc<std::sync::Mutex<HashMap<String, std::collections::BTreeSet<u64>>>>,
     /// Who may answer an approval prompt for each session. Kept beside the
     /// connection list because both change at the same moments: a connection
     /// attaching to a session, and a connection closing.
@@ -183,6 +175,40 @@ impl ConnectionRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .is_some_and(|owner| owner.as_deref() == epoch.owner())
+    }
+
+    fn launchers(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, std::collections::BTreeSet<u64>>> {
+        self.launchers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Makes the session end with this connection, unless it was open elsewhere before.
+    pub(super) async fn end_with(&self, session_id: &str, epoch: &ConnectionEpoch) {
+        let open_elsewhere =
+            self.inner.lock().await.get(session_id).is_some_and(|entries| {
+                entries.iter().any(|entry| !Arc::ptr_eq(&entry.epoch, epoch))
+            });
+        let mut launchers = self.launchers();
+        if !open_elsewhere || launchers.contains_key(session_id) {
+            launchers.entry(session_id.to_string()).or_default().insert(epoch.id());
+        }
+    }
+
+    /// Forgets a connection that has gone, and says which sessions end with it.
+    fn take_ending(&self, epoch: &ConnectionEpoch) -> Vec<String> {
+        let mut ending = Vec::new();
+        self.launchers().retain(|session_id, ids| {
+            if ids.remove(&epoch.id()) && ids.is_empty() {
+                ending.push(session_id.clone());
+            }
+            !ids.is_empty()
+        });
+        ending
+    }
+
+    pub(super) fn has_launcher(&self, session_id: &str) -> bool {
+        self.launchers().contains_key(session_id)
     }
 
     pub(crate) fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
@@ -374,6 +400,7 @@ impl ConnectionRegistry {
     }
 
     pub(crate) async fn remove_session(&self, session_id: &str) {
+        self.launchers().remove(session_id);
         if let Some(entries) = self.inner.lock().await.remove(session_id) {
             for entry in entries.iter().filter(|entry| entry.epoch.is_peer()) {
                 if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
@@ -514,8 +541,8 @@ impl AcpServer {
     pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
         state.connections.remove_epoch(epoch).await;
         state.session_manager.drop_env_given_by(epoch.id());
-        for session_id in epoch.take_ending() {
-            Self::end_unwatched_session(state, &DriftSessionId(session_id)).await;
+        for session_id in state.connections.take_ending(epoch) {
+            Self::end_launched_session(state, &DriftSessionId(session_id)).await;
         }
     }
 }

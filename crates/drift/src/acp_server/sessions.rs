@@ -324,7 +324,7 @@ impl AcpServer {
                 .await
         };
 
-        Self::take_attach_meta(&state, &session.id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &session.id, req.meta.as_ref(), &epoch).await;
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory. Tool
@@ -474,6 +474,7 @@ impl AcpServer {
             }
         };
 
+        state.connections.prompts.thawed(&raw_id).await;
         // An automatic tab must never restore a session closed after the poll.
         let active_only = req
             .meta
@@ -511,7 +512,7 @@ impl AcpServer {
         }
 
         let id = DriftSessionId(raw_id.clone());
-        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch).await;
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let mut meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
@@ -568,7 +569,7 @@ impl AcpServer {
 
     /// Takes what `drift acp --attach` puts in a request for a session: whether the session ends
     /// with the connection, and the variables of `--attach-env`.
-    fn take_attach_meta(
+    async fn take_attach_meta(
         state: &ServerState,
         id: &DriftSessionId,
         meta: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -577,7 +578,7 @@ impl AcpServer {
         if meta.and_then(|m| m.get(crate::acp_attach::END_META_KEY))
             == Some(&serde_json::Value::Bool(true))
         {
-            epoch.end_with_me(&id.0);
+            state.connections.end_with(&id.0, epoch).await;
         }
         let Some(given) = meta.and_then(|m| m.get(crate::acp_attach::ENV_META_KEY)) else {
             return;
@@ -626,6 +627,7 @@ impl AcpServer {
     ) {
         let raw_id: String = req.session_id.0.to_string();
         info!("Resuming session: {}", raw_id);
+        state.connections.prompts.thawed(&raw_id).await;
         let was_active =
             state.session_manager.session_exists(&DriftSessionId(raw_id.clone())).await;
         if !state.connections.permits(&raw_id, &epoch)
@@ -649,7 +651,7 @@ impl AcpServer {
             return;
         }
         let id = DriftSessionId(raw_id.clone());
-        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch);
+        Self::take_attach_meta(&state, &id, req.meta.as_ref(), &epoch).await;
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let _ = responder

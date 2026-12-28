@@ -310,3 +310,34 @@ fn test_acp_server_preload_session_id_none_by_default() {
     .unwrap();
     assert_eq!(server.state().preload_session_id, None);
 }
+
+#[tokio::test]
+async fn a_launcher_that_goes_stops_everything_its_session_had_going() {
+    let state = crate::acp_server::tests_support::state();
+    let manager = state.session_manager.clone();
+    let (id, other) =
+        (manager.create_session("a".into()).await.id, manager.create_session("b".into()).await.id);
+    let (first, second) = (
+        ConnectionEpoch::new(ConnectionMeta::default()),
+        ConnectionEpoch::new(ConnectionMeta::default()),
+    );
+    let (_, wakeup, _) =
+        manager.register_background_task(&id, "schedule_wakeup", "later".into()).await;
+    let (_, others, _) =
+        manager.register_background_task(&other, "schedule_wakeup", "later".into()).await;
+    let sub = DriftSessionId("sub".into());
+    let (_, delegation, _mailbox, _) =
+        manager.register_delegation(&id, "1".into(), sub.clone(), "p".into(), None).await;
+    let (_, nested, _) = manager.register_background_task(&sub, "shell_exec", "x".into()).await;
+
+    // Two launchers have it open: it ends with the last of them.
+    state.connections.end_with(&id.0, &first).await;
+    state.connections.end_with(&id.0, &second).await;
+    AcpServer::remove_connections_for_epoch(&state, &first).await;
+    assert!(manager.session_exists(&id).await && !wakeup.is_cancelled());
+
+    AcpServer::remove_connections_for_epoch(&state, &second).await;
+    assert!(wakeup.is_cancelled() && delegation.is_cancelled() && nested.is_cancelled());
+    assert!(!manager.session_exists(&id).await);
+    assert!(!others.is_cancelled() && manager.session_exists(&other).await);
+}
