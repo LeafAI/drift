@@ -132,6 +132,7 @@ impl AcpServer {
         // being silently re-queried forever. Reset by any turn that actually
         // makes tool calls.
         let mut default_plan_continuation_used = false;
+        Self::report_lost_emitters(&state, session_id).await;
         // Spill policy for oversized tool results: computed once per turn, the
         // session's outputs dir is stable for the turn's lifetime.
         let spill = ToolResultSpill::for_session(&state, session_id).await;

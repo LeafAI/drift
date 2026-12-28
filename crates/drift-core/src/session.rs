@@ -436,6 +436,14 @@ impl SessionManager {
         pending.remove(session_id)
     }
 
+    /// Whether a report was added that no model input has contained yet.
+    pub fn has_pending_followup(&self, session_id: &SessionId) -> bool {
+        self.pending_followups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
     /// Takes model input and consumes the pending batch under one read lock, so a report is
     /// either in this snapshot (marker cleared) or appended later (marker kept).
     pub async fn messages_for_generation(&self, id: &SessionId) -> Result<Vec<Message>, CoreError> {

@@ -612,3 +612,162 @@ async fn a_call_without_the_flag_still_runs_in_the_foreground_as_before() {
     assert!(!crate::background_exec::wants_background(&tc.name, &tc.arguments));
     assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
 }
+
+// ---- emitters --------------------------------------------------------------------------
+
+async fn user_messages(state: &ServerState, session: &drift_core::Session) -> Vec<String> {
+    state
+        .session_manager
+        .get_messages(&session.id)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(u) => Some(u.content.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn running(state: &ServerState, session: &drift_core::Session) -> usize {
+    let tasks = state.session_manager.list_background_tasks(&session.id).await;
+    tasks.iter().filter(|t| t.status == drift_core::BackgroundTaskStatus::Running).count()
+}
+
+fn emitter(tool: &str, args: serde_json::Value) -> drift_provider::ToolCall {
+    let mut call = bg_call(tool, args);
+    call.arguments["emitter"] = serde_json::json!(true);
+    call
+}
+
+#[tokio::test]
+async fn an_emitter_wakes_the_model_while_it_runs_and_ends_at_its_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, session) = background_state(dir.path(), "").await;
+    let reply = |text: &str| GenerateResponse { text: text.into(), ..Default::default() };
+    state.provider =
+        Arc::new(Mutex::new(MockProvider::new(vec![reply("saw one"), reply("saw the end")])));
+    let go = dir.path().join("go");
+    let command = format!(
+        "echo one; while [ ! -e {} ]; do sleep 0.05; done; echo two; echo BUILD OK; sleep 60; echo late",
+        go.display()
+    );
+    let result = start(
+        &state,
+        &session,
+        &emitter(
+            "shell_exec",
+            serde_json::json!({ "command": command, "until": "^BUILD", "emit_every_secs": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(result.content["status"], "started", "{:?}", result.content);
+
+    let first = wait_for_report(&state, &session, "message 1").await;
+    assert!(first.contains("1 line") && first.ends_with("\none"), "{first}");
+    assert_eq!(running(&state, &session).await, 1, "it goes on");
+    std::fs::write(&go, "").unwrap();
+    let last = wait_for_report(&state, &session, "ended: condition met").await;
+    assert!(last.contains("Matched: BUILD OK") && last.contains("\ntwo\n"), "{last}");
+    assert!(!last.contains("late"), "{last}");
+    assert_eq!(running(&state, &session).await, 0);
+    for _ in 0..400 {
+        let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        let said = |text: &str| messages.iter().any(|m| format!("{m:?}").contains(text));
+        if said("saw one") && said("saw the end") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the model was not woken for each message");
+}
+
+#[tokio::test]
+async fn an_emitter_that_fails_says_so_with_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, session) = background_state(dir.path(), "ok").await;
+    let call =
+        emitter("shell_exec", serde_json::json!({"command": "echo no such topic >&2; exit 4"}));
+    start(&state, &session, &call).await;
+    let last = wait_for_report(&state, &session, "ended: exit code 4").await;
+    assert!(last.contains("no such topic") && last.contains("Report the error"), "{last}");
+}
+
+#[tokio::test]
+async fn a_script_can_be_an_emitter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, session) = background_state(dir.path(), "ok").await;
+    let args = serde_json::json!({
+        "source": "text('one'); await tools.shell_exec({ command: 'true' }); text('two'); return 7;",
+        "emitter": true
+    });
+    start_code(&state, &session, dir.path(), args).await;
+    let last = wait_for_report(&state, &session, "ended: the program ended").await;
+    assert!(last.contains("one\ntwo") && last.contains("returned: 7"), "{last}");
+}
+
+#[tokio::test]
+async fn stopping_an_emitter_kills_its_command_and_only_the_users_stop_leaves_a_note() {
+    for by_user in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let marker = dir.path().join("late");
+        let command = format!("sleep 1.5; touch {}", marker.display());
+        start(&state, &session, &emitter("shell_exec", serde_json::json!({"command": command})))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if by_user {
+            AcpServer::cancel_task_for_user(&state, &session.id, "task-1").await.unwrap();
+        } else {
+            let stop = |id: &str| ToolCall {
+                id: Some("s".into()),
+                name: "task_stop".into(),
+                arguments: serde_json::json!({ "task_id": id }),
+            };
+            let wrong = start(&state, &session, &stop("task-9")).await;
+            assert!(wrong.is_error && format!("{:?}", wrong.content).contains("task-1"));
+            assert_eq!(start(&state, &session, &stop("task-1")).await.content["status"], "stopped");
+        }
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert!(!marker.exists(), "the command went on");
+        AcpServer::report_lost_emitters(&state, &session.id).await;
+        let messages = user_messages(&state, &session).await;
+        assert_eq!(messages.len(), usize::from(by_user), "{messages:?}");
+        if by_user {
+            assert!(messages[0].contains("stopped by the user"), "{messages:?}");
+            assert!(!state.session_manager.has_pending_followup(&session.id), "it wakes nobody");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_model_is_told_once_of_emitters_that_a_restart_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, session) = background_state(dir.path(), "ok").await;
+    start(&state, &session, &emitter("shell_exec", serde_json::json!({"command": "sleep 60"})))
+        .await;
+    AcpServer::report_lost_emitters(&state, &session.id).await;
+    assert!(user_messages(&state, &session).await.is_empty(), "it still runs");
+
+    state.session_manager.cancel_every_background_task().await; // as a process that exits does
+    AcpServer::report_lost_emitters(&state, &session.id).await;
+    AcpServer::report_lost_emitters(&state, &session.id).await;
+    let messages = user_messages(&state, &session).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("task-1") && messages[0].contains("sleep 60"), "{messages:?}");
+}
+
+#[tokio::test]
+async fn a_wrong_emitter_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, session) = background_state(dir.path(), "ok").await;
+    for call in [
+        emitter("shell_exec", serde_json::json!({"command": "true", "until": "("})),
+        emitter("script_exec", serde_json::json!({"source": "1"})),
+        bg_call("shell_exec", serde_json::json!({"command": "true", "until": "x"})),
+    ] {
+        let result = start(&state, &session, &call).await;
+        assert!(result.is_error, "{:?}", result.content);
+    }
+    assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
+}

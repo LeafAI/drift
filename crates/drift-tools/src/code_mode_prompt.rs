@@ -14,7 +14,7 @@ pub const MAX_SECONDS: u64 = 120;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub fn code_exec_tool_schema() -> Value {
-    serde_json::json!({
+    let mut schema = serde_json::json!({
         "type": "object",
         "properties": {
             "source": {
@@ -33,7 +33,11 @@ pub fn code_exec_tool_schema() -> Value {
         },
         "required": ["source"],
         "additionalProperties": false
-    })
+    });
+    for (name, property) in crate::background::emitter_properties() {
+        schema["properties"][name] = property;
+    }
+    schema
 }
 
 /// The name a tool has in a script: MCP tools are `server__tool` and keep that spelling.

@@ -8,21 +8,34 @@ use serde_json::Value;
 /// The name of the argument that asks for a background run.
 pub const BACKGROUND_ARG: &str = "background";
 
+/// Asks for a background run that sends its output while it runs. Implies [`BACKGROUND_ARG`].
+pub const EMITTER_ARG: &str = "emitter";
+/// With an emitter: a regular expression; the first line that matches ends the run.
+pub const UNTIL_ARG: &str = "until";
+/// With an emitter: the least seconds between two messages.
+pub const EMIT_EVERY_ARG: &str = "emit_every_secs";
+
+/// The tools whose output an emitter can send. `script_exec` has none.
+pub const EMITTER_CAPABLE: &[&str] = &["shell_exec", "code_exec"];
+
 /// The tools that can run in the background.
 pub const BACKGROUND_CAPABLE: &[&str] = &["shell_exec", "script_exec", "code_exec"];
 
 /// Whether `tool`'s call with `arguments` asks to run in the background: the tool can, and
-/// `background` is exactly `true`. A string `"true"` or a number does not count, so a model that
+/// `background` (or `emitter`) is exactly `true`. A string `"true"` or a number does not count, so a model that
 /// sends the wrong type gets a normal, blocking call rather than a surprise.
 pub fn wants_background(tool: &str, arguments: &Value) -> bool {
-    BACKGROUND_CAPABLE.contains(&tool) && arguments.get(BACKGROUND_ARG) == Some(&Value::Bool(true))
+    let on = |name: &str| arguments.get(name) == Some(&Value::Bool(true));
+    BACKGROUND_CAPABLE.contains(&tool) && (on(BACKGROUND_ARG) || on(EMITTER_ARG))
 }
 
-/// `arguments` without the `background` flag, for passing on to the tool itself.
+/// `arguments` without what is about the background run, for passing on to the tool itself.
 pub fn without_background_flag(arguments: &Value) -> Value {
     let mut args = arguments.clone();
     if let Some(map) = args.as_object_mut() {
-        map.remove(BACKGROUND_ARG);
+        for name in [BACKGROUND_ARG, EMITTER_ARG, UNTIL_ARG, EMIT_EVERY_ARG] {
+            map.remove(name);
+        }
     }
     args
 }
@@ -33,7 +46,33 @@ pub const ARG_DESCRIPTION: &str = "Set true to run this in the background: it re
 once and its result (exit status and the end of its output) is added to the conversation when it \
 finishes. Use for long builds, test runs or servers; see /task.";
 
-/// `schema` with the `background` argument added, for the tools that support it. Other tools'
+/// The arguments of an emitter, for the schema of a tool of [`EMITTER_CAPABLE`].
+pub fn emitter_properties() -> [(&'static str, Value); 3] {
+    [
+        (
+            EMITTER_ARG,
+            serde_json::json!({ "type": "boolean", "description":
+                "With background: send each printed line (for code_exec each text()) to the \
+                 conversation while it runs, collected into at most one message a minute, and say \
+                 why it ended. For watching a log, a topic or a queue without starting a task again \
+                 and again. Runs until it ends, `until` matches, `timeout_secs` (no default here) or \
+                 task_stop. Make programs flush every line." }),
+        ),
+        (
+            UNTIL_ARG,
+            serde_json::json!({ "type": "string", "description":
+                "With emitter: a regex; the first line that matches ends the task and is sent at \
+                 once." }),
+        ),
+        (
+            EMIT_EVERY_ARG,
+            serde_json::json!({ "type": "integer", "minimum": 1, "description":
+                "With emitter: least seconds between messages (default 60). Each one costs a turn." }),
+        ),
+    ]
+}
+
+/// `schema` with the `background` argument (and those of an emitter) added, for the tools that support it. Other tools'
 /// schemas, and one that already declares `background` itself, are returned unchanged.
 pub fn inject_background_arg(tool: &str, mut schema: schemars::Schema) -> schemars::Schema {
     if !BACKGROUND_CAPABLE.contains(&tool) {
@@ -50,6 +89,9 @@ pub fn inject_background_arg(tool: &str, mut schema: schemars::Schema) -> schema
             BACKGROUND_ARG.to_string(),
             serde_json::json!({ "type": "boolean", "description": ARG_DESCRIPTION }),
         );
+        if EMITTER_CAPABLE.contains(&tool) {
+            props.extend(emitter_properties().map(|(name, schema)| (name.to_string(), schema)));
+        }
     }
     schema
 }
@@ -71,6 +113,15 @@ mod tests {
         assert!(!wants_background("file_read", &json!({"background": true})));
         assert!(!wants_background("web_fetch", &json!({"background": true})));
         assert!(!wants_background("shell_exec", &json!({"background": false})));
+        assert!(wants_background("shell_exec", &json!({"emitter": true})));
+        assert!(!wants_background("shell_exec", &json!({"emitter": "true"})));
+        assert_eq!(
+            without_background_flag(&json!({
+                "command": "c", "emitter": true, "background": true, "until": "x",
+                "emit_every_secs": 5
+            })),
+            json!({ "command": "c" })
+        );
         assert!(!wants_background("shell_exec", &json!({})));
     }
 
@@ -88,6 +139,7 @@ mod tests {
             let props = &out.as_object().unwrap()["properties"];
             assert_eq!(props["background"]["type"], "boolean", "{tool}");
             assert!(props["x"].is_object(), "{tool}: existing properties stay");
+            assert_eq!(props["until"].is_object(), *tool != "script_exec", "{tool}");
             assert!(
                 !out.as_object()
                     .unwrap()

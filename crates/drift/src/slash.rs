@@ -1200,7 +1200,7 @@ pub async fn dispatch(
             }
         }
         SlashCommand::Task(TaskCommand::Cancel { id }) => {
-            match state.session_manager.cancel_background_task(session_id, &id).await {
+            match crate::acp_server::AcpServer::cancel_task_for_user(state, session_id, &id).await {
                 Ok(()) => format!("Cancelled task {id}."),
                 Err(e) => format!("Failed to cancel task {id}: {e}"),
             }

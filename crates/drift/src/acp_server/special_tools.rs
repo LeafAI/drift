@@ -98,6 +98,7 @@ impl AcpServer {
                         source,
                         &tool_names,
                         crate::code_exec::foreground_budget(&tc.arguments),
+                        None,
                     )
                     .await,
                 )
@@ -700,6 +701,20 @@ impl AcpServer {
                         id: tc.id.clone(),
                     },
                     Err(error) => err_result(error),
+                }
+            }
+            n if n == drift_tools::TASK_STOP_TOOL_NAME => {
+                let Some(id) = tc.arguments.get("task_id").and_then(|v| v.as_str()) else {
+                    return err_result("task_stop needs a `task_id`".to_string());
+                };
+                match Self::stop_task(state, session_id, id).await {
+                    Ok(()) => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({ "status": "stopped", "task_id": id }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(e) => err_result(e),
                 }
             }
             n if n == drift_tools::SESSION_LIST_TOOL_NAME => {

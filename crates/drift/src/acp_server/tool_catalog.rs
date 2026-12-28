@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 const ALWAYS: &[&str] = &[
     "shell_exec",
     "code_exec",
+    "task_stop",
     "file_read",
     "file_edit",
     "file_write",

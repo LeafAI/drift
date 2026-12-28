@@ -709,6 +709,8 @@ pub const DELEGATION_CHECK_TOOL_NAME: &str = "delegation_check";
 pub const CODE_EXEC_TOOL_NAME: &str = "code_exec";
 /// Reaches the tools that are not in the model's list; see `tools.mode` in the configuration.
 pub const USE_TOOL_NAME: &str = "use_tool";
+/// Stops a background task of the session.
+pub const TASK_STOP_TOOL_NAME: &str = "task_stop";
 /// Tool name for listing remembered outbound ACP peers. See `docs/agent-peers.md`.
 pub const AGENT_PEERS_TOOL_NAME: &str = "agent_peers";
 /// Not offered to the model until the dial exists. The schema is fixed now.
@@ -744,6 +746,7 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == DELEGATION_CHECK_TOOL_NAME
         || name == CODE_EXEC_TOOL_NAME
         || name == USE_TOOL_NAME
+        || name == TASK_STOP_TOOL_NAME
         || name == AGENT_PEERS_TOOL_NAME
         || name == AGENT_OPEN_TOOL_NAME
         || name == AGENT_SESSION_TOOL_NAME
@@ -1046,6 +1049,18 @@ pub fn agent_open_tool_schema() -> serde_json::Value {
     })
 }
 
+pub fn task_stop_tool_description() -> &'static str {
+    "Stop a background task of this session, by the task_id it was started with: a command, a \
+     script, an emitter, a crawl or a scheduled wakeup. What it has not sent yet is dropped."
+}
+pub fn task_stop_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": { "task_id": { "type": "string" } },
+        "required": ["task_id"],
+        "additionalProperties": false
+    })
+}
 pub fn session_list_tool_description() -> &'static str {
     "List accessible active sessions in this Drift process, including session_id, title, cwd, running and queue_length. Use prompt to communicate locally."
 }

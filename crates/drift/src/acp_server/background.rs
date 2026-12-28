@@ -78,6 +78,10 @@ impl AcpServer {
         {
             return err(reason);
         }
+        let emitter = match crate::emitter::options(&tc.name, &tc.arguments) {
+            Ok(options) => options,
+            Err(msg) => return err(msg),
+        };
         let arguments = crate::background_exec::without_background_flag(&tc.arguments);
         // `code_exec` is not a registry tool, so there is nothing to look up for it; what it does
         // is checked call by call as it runs. The others are checked here, once.
@@ -100,8 +104,41 @@ impl AcpServer {
         };
 
         let description = background_description(&tc.name, &arguments);
-        let (task_id, cancel_token, _progress) =
-            state.session_manager.register_background_task(session_id, &tc.name, description).await;
+        let (task_id, cancel_token, progress) = state
+            .session_manager
+            .register_background_task(session_id, &tc.name, description.clone())
+            .await;
+        if let Some(options) = emitter {
+            if let Some(path) = Self::emitter_record(state, session_id).await {
+                crate::emitter::record::add(&path, &task_id, &description);
+            }
+            Self::spawn_emitter(
+                EmitterRun {
+                    state: state.clone(),
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    progress,
+                },
+                tc.name.clone(),
+                arguments,
+                permissions,
+                script_ctx,
+                options,
+                cancel_token,
+            );
+            return ToolResult {
+                name: tc.name.clone(),
+                content: serde_json::json!({
+                    "status": "started",
+                    "task_id": task_id,
+                    "note": "What it prints is added to the conversation while it runs, and a last \
+                             message says why it ended. Do not wait or poll for it: go on, or end \
+                             your turn. Stop it with task_stop."
+                }),
+                is_error: false,
+                id: tc.id.clone(),
+            };
+        }
         Self::spawn_background_exec(
             state.clone(),
             session_id.clone(),
@@ -117,7 +154,7 @@ impl AcpServer {
             content: serde_json::json!({
                 "status": "started",
                 "task_id": task_id,
-                "note": "Running in the background; use /task to see it or /task cancel to stop it. \
+                "note": "Running in the background; stop it with task_stop (the user: /task cancel). \
                          Its result is added to the conversation when it finishes."
             }),
             is_error: false,
@@ -235,7 +272,7 @@ impl AcpServer {
             };
             let source = arguments.get("source").and_then(|v| v.as_str()).unwrap_or_default();
             let names = Self::script_callable_tools(state).await;
-            let ran = crate::code_exec::run_within(&ctx, source, &names, timeout).await;
+            let ran = crate::code_exec::run_within(&ctx, source, &names, timeout, None).await;
             return match ran {
                 Ok(out) => {
                     let detail = serde_json::json!({ "tool_calls": out.tool_calls });
@@ -430,5 +467,274 @@ impl AcpServer {
                 let _ = connection.send_notification(notification);
             }
         });
+    }
+
+    /// The file that lists the running emitters of a session. `None` without persistence.
+    async fn emitter_record(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> Option<std::path::PathBuf> {
+        let log = state.session_manager.session_log_path(session_id).await?;
+        Some(log.with_file_name("emitters.json"))
+    }
+
+    fn spawn_emitter(
+        run: EmitterRun,
+        tool: String,
+        arguments: serde_json::Value,
+        permissions: Option<PermissionSet>,
+        script_ctx: Option<crate::code_exec::CallContext>,
+        options: crate::emitter::Options,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) {
+        crate::log_writer::spawn(async move {
+            use crate::emitter::{End, Exit};
+            let began = std::time::Instant::now();
+            let (tx, rx) = tokio::sync::mpsc::channel(1024);
+            let program = Self::run_emitting(&run, &tool, arguments, permissions, script_ctx, tx);
+            let ended = crate::emitter::pump(rx, program, &options, &cancel_token, &run).await;
+            if ended.end == End::Cancelled {
+                // By the user, the model, or a session or process that ends; the first two are off
+                // the record already, and of the others the model is told when it is asked again.
+                return;
+            }
+            let file = Self::keep_full_output(
+                &run.state,
+                &run.session_id,
+                &format!("{}-last", run.task_id),
+                &ended.rest.text(),
+            )
+            .await;
+            let Some(text) = crate::emitter::last_message(
+                &run.task_id,
+                &ended,
+                options.until.as_ref(),
+                began.elapsed(),
+                file.as_deref(),
+            ) else {
+                return;
+            };
+            if let Some(path) = Self::emitter_record(&run.state, &run.session_id).await {
+                crate::emitter::record::remove(&path, &run.task_id);
+            }
+            let failed = matches!(&ended.end, End::Exited(Exit::Failed(_)))
+                || matches!(&ended.end, End::Exited(Exit::Finished { code: Some(c), .. }) if *c != 0);
+            let status = if failed {
+                drift_core::BackgroundTaskStatus::Failed
+            } else {
+                drift_core::BackgroundTaskStatus::Completed
+            };
+            let summary = text.lines().next().unwrap_or_default().to_string();
+            run.state
+                .session_manager
+                .complete_background_task(&run.session_id, &run.task_id, status, Some(summary))
+                .await;
+            run.report(text).await;
+        });
+    }
+
+    /// Runs the tool of an emitter, giving what it prints to `lines`. Dropping the future stops it.
+    async fn run_emitting(
+        run: &EmitterRun,
+        tool: &str,
+        arguments: serde_json::Value,
+        permissions: Option<PermissionSet>,
+        script_ctx: Option<crate::code_exec::CallContext>,
+        lines: tokio::sync::mpsc::Sender<String>,
+    ) -> crate::emitter::Exit {
+        use crate::emitter::Exit;
+        let state = &run.state;
+        if tool == drift_tools::CODE_EXEC_TOOL_NAME {
+            let Some(ctx) = script_ctx else { return Exit::Failed("no script context".into()) };
+            let source = arguments.get("source").and_then(|v| v.as_str()).unwrap_or_default();
+            let names = Self::script_callable_tools(state).await;
+            // The emitter's own time limit is the only one.
+            let budget = Duration::from_secs(10 * 365 * 24 * 3600);
+            return match crate::code_exec::run_within(&ctx, source, &names, budget, Some(lines))
+                .await
+            {
+                Ok(out) => Exit::Finished {
+                    code: None,
+                    note: out.value.map(|v| format!("returned: {v}")).unwrap_or_default(),
+                },
+                Err(e) => Exit::Failed(e),
+            };
+        }
+        let registry = Arc::clone(&state.tool_registry);
+        let ctx = Self::make_session_context(state, &run.session_id).await;
+        let tool = tool.to_string();
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _raise = drift_tools::cancel::RaiseOnDrop(abandoned.clone());
+        let job = crate::log_writer::spawn_blocking(move || {
+            let _scope = drift_tools::cancel::enter(abandoned);
+            let sink = |line: serde_json::Value| {
+                if let serde_json::Value::String(line) = line {
+                    let _ = lines.blocking_send(line); // closed: the emitter is over
+                }
+            };
+            registry.execute_checked_with_progress(
+                &tool,
+                &arguments,
+                permissions.as_ref(),
+                &ctx,
+                Some(&sink),
+            )
+        });
+        match job.await {
+            Ok(Ok(value)) => Exit::Finished {
+                code: value.get("exit_code").and_then(|v| v.as_i64()),
+                note: value.get("stderr").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            },
+            Ok(Err(e)) => Exit::Failed(e.to_string()),
+            Err(join) => Exit::Failed(format!("task panicked: {join}")),
+        }
+    }
+
+    /// Stops a task for the model. A source the user started with `/input` is the user's.
+    pub(super) async fn stop_task(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        task_id: &str,
+    ) -> Result<(), String> {
+        let tasks = state.session_manager.list_background_tasks(session_id).await;
+        let mine = |t: &&drift_core::BackgroundTaskInfo| {
+            t.status == drift_core::BackgroundTaskStatus::Running
+                && t.kind != crate::input_source::INPUT_TASK_KIND
+        };
+        if !tasks.iter().filter(mine).any(|t| t.id == task_id) {
+            let running: Vec<&str> = tasks.iter().filter(mine).map(|t| t.id.as_str()).collect();
+            return Err(if running.is_empty() {
+                format!("{task_id} is not running; no task of this session is")
+            } else {
+                format!("{task_id} is not running; running are {}", running.join(", "))
+            });
+        }
+        Self::cancel_task(state, session_id, task_id).await.map_err(|e| e.to_string())
+    }
+
+    /// `/task cancel`: stops the task and leaves a note for the model, which would otherwise go on
+    /// waiting for it. The note wakes nobody.
+    pub(crate) async fn cancel_task_for_user(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        task_id: &str,
+    ) -> Result<(), drift_core::CoreError> {
+        let started_by_model = state
+            .session_manager
+            .list_background_tasks(session_id)
+            .await
+            .iter()
+            .any(|t| t.id == task_id && t.kind != crate::input_source::INPUT_TASK_KIND);
+        Self::cancel_task(state, session_id, task_id).await?;
+        if started_by_model {
+            let note = format!(
+                "[background task {task_id}] stopped by the user. Nothing more will come from it. \
+                 Do not start it again unless the user asks."
+            );
+            if let Err(e) =
+                state.session_manager.add_message(session_id, Message::User(note.into())).await
+            {
+                tracing::warn!("session {}: no note about {task_id}: {e}", session_id.0);
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancel_task(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        task_id: &str,
+    ) -> Result<(), drift_core::CoreError> {
+        state.session_manager.cancel_background_task(session_id, task_id).await?;
+        if let Some(path) = Self::emitter_record(state, session_id).await {
+            crate::emitter::record::remove(&path, task_id);
+        }
+        Ok(())
+    }
+
+    /// Tells the model, at the start of a turn, of emitters that ended with their process or with
+    /// the session, which nobody could report then.
+    pub(super) async fn report_lost_emitters(state: &ServerState, session_id: &DriftSessionId) {
+        let Some(path) = Self::emitter_record(state, session_id).await else { return };
+        if !path.exists() {
+            return;
+        }
+        let running: Vec<String> = state
+            .session_manager
+            .list_background_tasks(session_id)
+            .await
+            .into_iter()
+            .filter(|t| t.status == drift_core::BackgroundTaskStatus::Running)
+            .map(|t| t.id)
+            .collect();
+        let lost = crate::emitter::record::take_lost(&path, &running);
+        if lost.is_empty() {
+            return;
+        }
+        let list: String =
+            lost.iter().map(|e| format!("\n- {} ({})", e.task_id, e.description)).collect();
+        let note = format!(
+            "[background tasks] drift or this session was restarted, which stopped these emitters; \
+             what they would have sent since is missing:{list}\nStart again those that are still \
+             needed. This note is from drift, not from the user."
+        );
+        if let Err(e) =
+            state.session_manager.add_message(session_id, Message::User(note.into())).await
+        {
+            tracing::warn!("session {}: no note about lost emitters: {e}", session_id.0);
+        }
+    }
+}
+
+/// An emitter and the session it reports to.
+struct EmitterRun {
+    state: ServerState,
+    session_id: DriftSessionId,
+    task_id: String,
+    progress: drift_core::ProgressHandle,
+}
+
+impl EmitterRun {
+    /// Adds `text` to the conversation, wakes the model if it is idle, and shows it to the clients.
+    async fn report(&self, text: String) {
+        let (state, session_id) = (&self.state, &self.session_id);
+        if let Err(e) = state
+            .session_manager
+            .add_background_report(session_id, Message::User(text.clone().into()))
+            .await
+        {
+            tracing::warn!("{}: no message for session {}: {e}", self.task_id, session_id.0);
+            return;
+        }
+        AcpServer::spawn_followup_turn(state.clone(), session_id.clone(), Duration::ZERO);
+        for connection in state.connections.fanout(&session_id.0).await {
+            let _ = connection.send_notification(SessionNotification::new(
+                SessionId::new(session_id.0.clone()),
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
+                    text.clone(),
+                ))),
+            ));
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::emitter::EmitterHost for EmitterRun {
+    async fn unseen(&self) -> bool {
+        self.state.session_manager.has_pending_followup(&self.session_id)
+    }
+
+    async fn send(&self, number: u64, pending: crate::emitter::Pending) {
+        let file = AcpServer::keep_full_output(
+            &self.state,
+            &self.session_id,
+            &format!("{}-{number}", self.task_id),
+            &pending.text(),
+        )
+        .await;
+        *self.progress.write().unwrap_or_else(|p| p.into_inner()) =
+            Some(serde_json::json!({ "messages": number }));
+        self.report(crate::emitter::message(&self.task_id, number, &pending, file.as_deref()))
+            .await;
     }
 }

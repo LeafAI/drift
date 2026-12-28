@@ -29,6 +29,7 @@ pub(crate) mod code_exec;
 mod code_exec_hints;
 pub mod config;
 pub mod debug_proxy;
+mod emitter;
 mod followup;
 mod generation_watch;
 pub(crate) mod input_acp;
