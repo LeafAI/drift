@@ -205,6 +205,13 @@ mod enabled {
                 "process {} is locked; run `drift vault unlock` in a terminal to continue",
                 std::process::id()
             ));
+            // The daemon; the client of any other process sees that it waits.
+            if no_terminal == NoTerminal::Wait {
+                crate::notify::tell(
+                    crate::notify::Event::Locked,
+                    "it has started and waits for `drift vault unlock`".to_string(),
+                );
+            }
             let give_up = || no_terminal == NoTerminal::WaitForClient && stdin_closed();
             wait(&vault_path(), &socket_dir(), give_up)?
                 .ok_or_else(|| VaultError::Invalid("the client left before the unlock".into()))

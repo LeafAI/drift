@@ -119,6 +119,10 @@ pub struct DriftConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathConfig>,
 
+    /// How the daemon tells its user that it needs them. See [`crate::notify`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<crate::notify::NotifyConfig>,
+
     /// Tool permission policy. Absent → allow everything (backward compatible).
     #[serde(default)]
     pub permissions: Option<PermissionsConfig>,

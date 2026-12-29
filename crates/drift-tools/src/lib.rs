@@ -320,6 +320,7 @@ pub mod hooks_config;
 pub mod hooks_engine;
 pub mod mcp_client;
 pub mod mcp_config;
+pub mod oom;
 mod path_hint;
 pub mod permission_prompt;
 pub mod plugin_content;

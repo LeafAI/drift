@@ -262,6 +262,22 @@ the first of `web.auth.host_owners`, or to the only user there is, who can see a
 login as before. A daemon elsewhere can be attached to only without a login: set `DRIFT_ATTACH_SECRET` to its
 `--listen-secret`.
 
+### `drift notify` — Telling you when the daemon needs you
+
+`notify.command` in `~/.drift/config.yaml` is a command of your own that `drift acp --listen` runs when it starts and waits for
+`drift vault unlock`, and, on Linux, when the system kills one of its commands for lack of memory. The systemd service also runs
+it when it has ended by itself. It is run by `sh`, with the message in `$DRIFT_MESSAGE` and on standard input, and `locked`,
+`out-of-memory`, `stopped` or `test` in `$DRIFT_EVENT`:
+
+```yaml
+notify:
+  command: securl zulip send --server zulip --channel ops --topic drift --text "$DRIFT_MESSAGE"
+  # or: mail -s "drift: $DRIFT_EVENT" me@example.com
+```
+
+`drift notify` sends a test message. The command is used while the vault is locked, so it cannot refer to secrets in it. It has 30
+seconds; if it fails, the log says so.
+
 ### `drift run` — Drift Script Runner
 
 Executes a `.drift` script file with full AI bindings (ACP, LLM, MCP,

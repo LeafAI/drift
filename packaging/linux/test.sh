@@ -32,6 +32,7 @@ for root in "$stage/deb" "$stage/rpm"; do
     grep -Fx 'ConditionUser=!root' "$unit/drift.service"
     grep -Fx 'Restart=always' "$unit/drift.service"
     grep -Fx 'OOMPolicy=continue' "$unit/drift.service"
+    grep -Fx 'ExecStopPost=-/usr/bin/drift notify --service-ended' "$unit/drift.service"
 done
 
 # An upgrade leaves a running daemon alone, a first installation starts one, a removal stops it.

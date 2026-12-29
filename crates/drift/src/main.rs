@@ -42,6 +42,7 @@ mod local_socket;
 pub mod log_writer;
 mod loop_diagnostics;
 pub mod memory_tools;
+mod notify;
 mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
@@ -158,6 +159,9 @@ enum Commands {
     /// Keep drift's own API keys encrypted behind a passphrase
     #[cfg(feature = "vault")]
     Vault(vault::VaultArgs),
+
+    /// Run the `notify.command` of config.yaml, to try it out
+    Notify(notify::NotifyArgs),
 
     /// Query account-level usage limits for a configured provider
     Usage(usage::UsageArgs),
@@ -649,6 +653,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Auth(args)) => run_auth(args).await,
         #[cfg(feature = "vault")]
         Some(Commands::Vault(args)) => vault::run(args),
+        Some(Commands::Notify(args)) => Ok(notify::run(&args)?),
         Some(Commands::Usage(args)) => usage::run(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
@@ -1013,6 +1018,9 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     // Background commands and scripts die with the process: when the server ends, however it ends
     // (its client closed the channel, SIGTERM, SIGINT), every one still running is stopped first.
+    if args.listen.is_some() {
+        tokio::spawn(notify::watch_memory());
+    }
     let outcome = serve_until_stopped(&server, &args, &cfg).await;
     let stopped = server.stop_all_background_tasks().await;
     if stopped > 0 {
