@@ -219,7 +219,13 @@ button { cursor: pointer; }
 .capture .md > :last-child { margin-bottom: 0; }
 .md blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line-strong); color: var(--muted); }
 .md a { color: var(--accent); text-underline-offset: 2px; }
-.md .table-wrap { overflow: auto; margin: 0 0 10px; }
+.md .table-wrap { overflow: auto; margin: 0; }
+.table-block { margin: 0 0 10px; }
+.table-actions { display: flex; gap: 2px; margin-top: 2px; opacity: 0.45; transition: opacity 0.15s; }
+.table-block:hover .table-actions, .table-block:focus-within .table-actions { opacity: 1; }
+.msg-image { display: inline-block; max-width: 100%; max-height: 480px; border-radius: 8px; vertical-align: bottom; }
+.capture .msg-image { max-height: none; }
+.msg-image-missing { color: var(--muted); }
 .md table { border-collapse: collapse; }
 .md th, .md td { border: 1px solid var(--line); padding: 5px 10px; }
 

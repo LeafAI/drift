@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { anchoredScrollTop, cannotScroll, shouldLoadOlder } from "../lib/history-scroll";
 import type { ChatItem, HistoryState, SessionState, ToolRecord } from "../store/model";
 import { t } from "../strings";
@@ -6,6 +6,8 @@ import { formatDuration, preview } from "./format";
 import { useNow } from "./hooks";
 import { CopyActions } from "./CopyActions";
 import { Markdown } from "./Markdown";
+import { ReadFile } from "./MessageImage";
+import type { ReadFileResult } from "../acp/client";
 import { messageTime } from "./messageTime";
 
 const ToolRow = memo(function ToolRow({ tool }: { tool: ToolRecord }) {
@@ -182,8 +184,15 @@ function placementOf(box: HTMLElement, page: number | undefined): Placement {
   return { page, first, firstBottom: first ? bottomOf(first) : 0, height: box.scrollHeight };
 }
 
-export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; onRemoveQueued?: (requestId: string) => void; onLoadOlder?: () => void; connected?: boolean }) {
+export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, onReadFile, connected = true }: { session: SessionState; onReadFile?: (path: string) => Promise<ReadFileResult>; onStop?: () => void; onPromote?: (requestId: string) => void; onRemoveQueued?: (requestId: string) => void; onLoadOlder?: () => void; connected?: boolean }) {
   const end = useRef<HTMLDivElement>(null);
+  // The same function throughout: a new one would have every picture drawn again.
+  const reader = useRef(onReadFile);
+  reader.current = onReadFile;
+  const readFile = useCallback(
+    (path: string) => reader.current?.(path) ?? Promise.reject(new Error("no project to read from")),
+    [],
+  );
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -235,6 +244,7 @@ export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, 
 
   const groups = groupItems(session.items);
   return (
+    <ReadFile.Provider value={readFile}>
     <div className="chat-wrap">
       <div
         className="chat"
@@ -317,5 +327,6 @@ export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, 
         </button>
       )}
     </div>
+    </ReadFile.Provider>
   );
 }

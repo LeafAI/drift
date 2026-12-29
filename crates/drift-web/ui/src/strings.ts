@@ -153,6 +153,8 @@ export const t = {
   micLangLabel: "Speech language",
   copyMessage: "Copy",
   copyMessagePng: "Copy as PNG",
+  imageLoading: (what: string) => `[loading image: ${what}]`,
+  imageNotShown: (what: string) => `[image: ${what || "no description"}]`,
   copied: "Copied",
   downloadedPng: "Saved PNG",
   copyFailed: "Copy failed",

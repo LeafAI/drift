@@ -40,7 +40,7 @@ function card(element: Element, label: string): HTMLElement {
   title.className = "capture-label";
   title.textContent = label;
   const copy = element.cloneNode(true) as Element;
-  copy.querySelectorAll(".msg-actions, .code-actions").forEach((n) => n.remove());
+  copy.querySelectorAll(".msg-actions, .code-actions, .table-actions").forEach((n) => n.remove());
   copy.querySelectorAll("details").forEach((d) => d.setAttribute("open", ""));
   // A part of an answer, such as a code block, keeps the styles that its container gives it.
   const answer = element.parentElement?.closest(".md");
@@ -93,6 +93,8 @@ export async function renderElementPng(element: Element, label: string): Promise
   host.append(root);
   document.body.append(host);
   try {
+    // The copies load anew, and have no size until then.
+    await Promise.all(Array.from(root.querySelectorAll("img"), (img) => img.decode().catch(() => {})));
     const height = Math.ceil(root.getBoundingClientRect().height);
     const scale = captureScale(WIDTH, height, Math.min(2, Math.max(1, window.devicePixelRatio || 2)));
     return await draw(svgOf(root, height, scale), WIDTH * scale, height * scale);

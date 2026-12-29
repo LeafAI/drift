@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MAX_MARKDOWN_CHARS, plain, renderMarkdown, safeHref, type Block, type Inline } from "./markdown";
+import { imageSource, MAX_IMAGES, MAX_MARKDOWN_CHARS, plain, renderMarkdown, safeHref, type Block, type Inline } from "./markdown";
 
 const first = (md: string): Block => renderMarkdown(md)[0]!;
 const inlines = (md: string): readonly Inline[] => (first(md) as Extract<Block, { t: "p" }>).children;
@@ -42,6 +42,11 @@ describe("formatting", () => {
     expect(l.items[1]!.some((b) => b.t === "list")).toBe(true);
   });
 
+  test("a table keeps its source, to be copied", () => {
+    const md = "| a | b |\n|---|:-:|\n| `1` | **2** |";
+    expect((first(`${md}\n\nafter`) as Extract<Block, { t: "table" }>).source).toBe(md);
+  });
+
   test("tables, quotes and rules", () => {
     const t = first("| a | b |\n|---|---|\n| 1 | 2 |") as Extract<Block, { t: "table" }>;
     expect(t.head.map((c) => c.map(plain).join(""))).toEqual(["a", "b"]);
@@ -63,7 +68,7 @@ describe("formatting", () => {
 
 describe("raw HTML is never interpreted", () => {
   const nodeTags = (md: string) => new Set(walk(renderMarkdown(md)).map((n) => n.t));
-  const ALLOWED = new Set(["p", "h", "code", "quote", "list", "table", "hr", "text", "strong", "em", "del", "br", "link"]);
+  const ALLOWED = new Set(["p", "h", "code", "quote", "list", "table", "hr", "text", "strong", "em", "del", "br", "link", "image"]);
 
   test("script and event-handler markup is plain text", () => {
     for (const md of [
@@ -147,11 +152,36 @@ describe("links", () => {
 });
 
 describe("images", () => {
-  test("are never loaded: they become a text placeholder", () => {
+  const images = (md: string) => walk(renderMarkdown(md)).filter((n): n is Extract<Inline, { t: "image" }> => n.t === "image");
+
+  test("a file of the project and a bitmap in the message are shown", () => {
+    expect(images("![a chart](out/my%20chart.png)")).toEqual([{ t: "image", alt: "a chart", src: { file: "out/my chart.png" } }]);
+    expect(images("![](/abs/x.SVG)")[0]!.src).toEqual({ file: "/abs/x.SVG" });
+    const data = "data:image/png;base64,iVBORw0KGgo=";
+    expect(images(`![dot](${data})`)[0]!.src).toEqual({ data });
+  });
+
+  test("a remote image is not loaded: it becomes a link", () => {
     const md = "![a cat](https://tracker.example/pixel.gif)";
-    expect(walk(renderMarkdown(md)).some((n) => n.t === ("img" as any))).toBe(false);
+    expect(images(md)).toHaveLength(0);
+    expect(links(md)[0]!.href).toBe("https://tracker.example/pixel.gif");
     expect(plain(inlines(md)[0]!)).toBe("[image: a cat]");
-    expect(links(md)).toHaveLength(0);
+  });
+
+  test("nothing else is an image", () => {
+    for (const href of [
+      "//evil.example/x.png", "\\\\\\\\evil\\\\x.png", "javascript:alert(1)//x.png", "file:///etc/x.png", "blob:x.png", "C:/x.png",
+      "data:image/svg+xml;base64,PHN2Zz4=", "data:text/html;base64,PHA+", "data:image/png,x", "data:image/png;base64,a\"b",
+      "notes.txt", ".env", "%E0%A4%A.png", "a%00.png",
+    ]) {
+      expect(imageSource(href)).toBeNull();
+      expect(images(`![x](<${href}>)`)).toHaveLength(0);
+    }
+  });
+
+  test("a message full of images reads a limited number of files", () => {
+    expect(images("![x](a.png) ".repeat(MAX_IMAGES + 5))).toHaveLength(MAX_IMAGES);
+    expect(images("![x](a.png)")).toHaveLength(1);
   });
 
   test("an image with no alt text still says it was an image", () => {
