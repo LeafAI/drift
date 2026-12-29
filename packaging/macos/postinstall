@@ -10,10 +10,15 @@ uid=$(/usr/bin/stat -f %u /dev/console)
 domain="gui/$uid"
 /bin/launchctl print "$domain" >/dev/null 2>&1 || exit 0
 
-# Reload the definition on upgrade. Only manage the package's own job.
 label=com.leafai.drift
 plist="/Library/LaunchAgents/$label.plist"
-if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
+if state=$(/bin/launchctl print "$domain/$label" 2>/dev/null); then
+    # A running daemon may be in the middle of someone's work: when to restart is theirs.
+    if printf '%s\n' "$state" | /usr/bin/grep -Eq '^[[:space:]]*pid = [0-9]+'; then
+        echo "Drift: the running agent keeps the previous version until it is restarted:" \
+            "launchctl kickstart -k $domain/$label"
+        exit 0
+    fi
     /bin/launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
     # bootout is asynchronous; wait briefly for launchd to finish unloading.
     attempts=0

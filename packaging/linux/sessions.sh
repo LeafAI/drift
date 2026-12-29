@@ -9,7 +9,13 @@ while read -r uid user rest; do
     manager() { systemctl --user --machine="$user@.host" "$@"; }
     case "$1" in
         start)
-            manager daemon-reload && manager restart drift.service ;;
+            # A running daemon may be in the middle of someone's work: when to restart is theirs.
+            if manager daemon-reload && manager is-active --quiet drift.service; then
+                echo "Drift: $user's running service keeps the previous version until" \
+                    "'systemctl --user restart drift.service'."
+            else
+                manager start drift.service
+            fi ;;
         stop)
             manager stop drift.service ;;
     esac || echo "Drift: could not $1 service for $user. Check systemctl --user at login." >&2

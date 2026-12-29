@@ -99,8 +99,9 @@ def check(package, tmp):
         pid = wait_ready(job, port)
         print(f"Running as uid {os.getuid()} on port {port}, pid {pid}")
         run(postinstall, package, "/", "/")
-        pid = wait_ready(job, port, pid)
-        print(f"Reloaded on upgrade, pid {pid}")
+        time.sleep(2)
+        assert wait_ready(job, port) == pid, "the upgrade restarted a running daemon"
+        print(f"Left running on upgrade, pid {pid}")
         for signal in ("SIGTERM", "SIGKILL"):
             run("launchctl", "kill", signal, job)
             pid = wait_ready(job, port, pid)
