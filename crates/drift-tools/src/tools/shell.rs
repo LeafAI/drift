@@ -66,6 +66,7 @@ impl Tool for ShellExecTool {
         let timeout = Duration::from_secs(
             input["timeout_secs"].as_u64().filter(|&s| s > 0).unwrap_or(DEFAULT_TIMEOUT_SECS),
         );
+        let killed_before = crate::oom::kills();
         let mut child = spawn(input, ctx)?;
 
         // Drain stdout/stderr on dedicated threads so a large output stream can
@@ -125,7 +126,7 @@ impl Tool for ShellExecTool {
 
         Ok(serde_json::json!({
             "stdout": String::from_utf8_lossy(&stdout).to_string(),
-            "stderr": String::from_utf8_lossy(&stderr).to_string(),
+            "stderr": with_note(&stderr, killed_before),
             "exit_code": status.code()
         }))
     }
@@ -205,10 +206,23 @@ const MAX_LINE_BYTES: u64 = 64 * 1024;
 /// How much of the end of a watched command's stderr is kept.
 const STDERR_TAIL_BYTES: usize = 4096;
 
+/// What the command wrote to stderr, and after it whether memory ran out.
+fn with_note(stderr: &[u8], killed_before: Option<u64>) -> String {
+    let mut text = String::from_utf8_lossy(stderr).into_owned();
+    if let Some(note) = crate::oom::note(killed_before) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(note);
+    }
+    text
+}
+
 fn stream(
     mut child: Child,
     sink: crate::ProgressSink<'_>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let killed_before = crate::oom::kills();
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     thread::scope(|scope| {
         let lines = scope.spawn(move || {
@@ -264,7 +278,7 @@ fn stream(
             thread::sleep(Duration::from_millis(20));
         }
         Ok(serde_json::json!({
-            "stderr": String::from_utf8_lossy(&errors.join().unwrap_or_default()),
+            "stderr": with_note(&errors.join().unwrap_or_default(), killed_before),
             "exit_code": status.and_then(|s| s.code()),
         }))
     })

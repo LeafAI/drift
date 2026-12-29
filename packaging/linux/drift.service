@@ -11,6 +11,8 @@ Restart=always
 RestartSec=10s
 # A command that runs out of memory must not take the daemon and its sessions with it.
 OOMPolicy=continue
+# Says why it ended, if config.yaml has a notify.command. Quiet after a normal stop.
+ExecStopPost=-/usr/bin/drift notify --service-ended
 
 [Install]
 WantedBy=default.target
