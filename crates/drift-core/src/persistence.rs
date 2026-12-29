@@ -41,6 +41,9 @@ pub struct SessionMetadata {
     pub cwd: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    /// The web user whose session this is, who alone may see and use it. Set when it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// A persisted session's metadata plus derived, non-persisted fields
@@ -1135,6 +1138,7 @@ mod tests {
             config: HashMap::new(),
             cwd: None,
             project_id: None,
+            owner: None,
         }
     }
 
@@ -1470,6 +1474,7 @@ mod tests {
             config: HashMap::new(),
             cwd: None,
             project_id: None,
+            owner: None,
         };
 
         store.write_metadata(&metadata).unwrap();

@@ -346,6 +346,16 @@ fn fingerprint_message(v: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
+/// Whose a saved session is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedOwner {
+    /// There is no saved session of that id.
+    Unsaved,
+    /// Saved without an owner: made before owners were recorded, or without a web user.
+    Nobody,
+    User(String),
+}
+
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, Session>>>,
     persistence: Option<PersistenceConfig>,
@@ -605,6 +615,7 @@ impl SessionManager {
                 config: HashMap::new(),
                 cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 project_id: None,
+                owner: None,
             });
             session.store = Some(Arc::new(store));
         }
@@ -733,6 +744,10 @@ impl SessionManager {
         session.parent_id = Some(parent_id.clone());
         self.envs.inherit(parent_id, &session.id);
 
+        let parent_owner = self
+            .session_store(parent_id)
+            .await
+            .and_then(|store| store.load_metadata().ok().and_then(|metadata| metadata.owner));
         let parent_session_dir = {
             let sessions = self.sessions.read().await;
             sessions
@@ -751,6 +766,7 @@ impl SessionManager {
                 model: None,
                 status: SessionStatus::Active,
                 project_name: format!("{}/delegations", parent_id.0),
+                owner: parent_owner,
                 mode: None,
                 config: HashMap::new(),
                 cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -842,6 +858,7 @@ impl SessionManager {
                         config: HashMap::new(),
                         cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                         project_id: None,
+                        owner: None,
                     },
                     last_activity_at: session.message_times.last().copied(),
                     message_count: session.messages.len(),
@@ -1015,6 +1032,40 @@ impl SessionManager {
     ) -> Option<std::sync::Arc<crate::persistence::SessionStore>> {
         let sessions = self.sessions.read().await;
         sessions.get(id).and_then(|s| s.store.clone())
+    }
+
+    /// Records whose session it is, in memory only when it is not saved.
+    pub async fn set_session_owner(&self, id: &SessionId, owner: &str) {
+        let Some(store) = self.session_store(id).await else { return };
+        let owner = owner.to_string();
+        let written = Self::persist_blocking(move || {
+            let metadata = store.load_metadata()?;
+            store.write_metadata(&SessionMetadata { owner: Some(owner), ..metadata })
+        })
+        .await;
+        if let Err(e) = written {
+            tracing::warn!("Failed to record the owner of session {}: {e}", id.0);
+        }
+    }
+
+    /// Who the saved session `id` belongs to. A delegation belongs to whom its parent does.
+    pub fn saved_owner(&self, id: &str) -> SavedOwner {
+        let Some(config) = &self.persistence else { return SavedOwner::Unsaved };
+        if id.contains(['/', '\\']) || id.contains("..") {
+            return SavedOwner::Unsaved;
+        }
+        let load = |id: &str| {
+            let primary = SessionStore::open(&config.base_dir, &config.project_name, id);
+            primary.load_metadata().ok().or_else(|| {
+                Self::find_session_store_in_any_project(&config.base_dir, id)?.load_metadata().ok()
+            })
+        };
+        let metadata = load(id).or_else(|| load(id.rsplit_once('-')?.0));
+        match metadata {
+            None => SavedOwner::Unsaved,
+            Some(SessionMetadata { owner: None, .. }) => SavedOwner::Nobody,
+            Some(SessionMetadata { owner: Some(owner), .. }) => SavedOwner::User(owner),
+        }
     }
 
     pub async fn session_exists(&self, id: &SessionId) -> bool {
@@ -4380,6 +4431,7 @@ steps:
                     config: HashMap::new(),
                     cwd: None,
                     project_id: None,
+                    owner: None,
                 })
                 .unwrap();
             store
@@ -4432,6 +4484,7 @@ steps:
                     config: HashMap::new(),
                     cwd: None,
                     project_id: None,
+                    owner: None,
                 })
                 .unwrap();
             store.save_messages(&[], &[], &[]).unwrap();

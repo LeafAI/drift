@@ -441,6 +441,8 @@ impl AcpServer {
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
+        let owners = session_manager.clone();
+
         let state = ServerState {
             // Hot-swappable wrapper: ACP `_cc.leafai/provider/set` replaces the inner
             // provider at runtime via `TextGenerator::swap` (see
@@ -458,7 +460,10 @@ impl AcpServer {
             compaction,
             context_window,
             cancellations: Default::default(),
-            connections: Default::default(),
+            connections: ConnectionRegistry::with_policy(OwnerPolicy {
+                sessions: owners,
+                config: Arc::clone(&config),
+            }),
             turn_timeout,
             model: Arc::new(tokio::sync::RwLock::new(model)),
             api_key_suffix: Arc::new(tokio::sync::RwLock::new(api_key_suffix)),

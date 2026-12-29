@@ -53,7 +53,7 @@ impl LinkConnection for InProcessConnection {
 
     async fn run(&mut self, outgoing: LineSink, incoming: LineStream) -> Result<(), LinkError> {
         AcpServer::agent_component(self.state.clone(), self.epoch.clone())
-            .connect_to(Lines::new(outgoing, incoming))
+            .connect_to(Lines::new(outgoing, without_variables(incoming, self.epoch.clone())))
             .await
             .map_err(LinkError::Protocol)
     }
@@ -62,6 +62,13 @@ impl LinkConnection for InProcessConnection {
         // Remove the dead transport even when a session-owned turn is still running.
         AcpServer::remove_connections_for_epoch(&self.state, &self.epoch).await;
     }
+}
+
+/// Variables are taken out of a request before the protocol library sees it: what that cannot
+/// read it logs, request and all.
+fn without_variables(incoming: LineStream, epoch: ConnectionEpoch) -> LineStream {
+    use futures::StreamExt;
+    Box::pin(incoming.map(move |line| line.map(|line| epoch.hold_env(line))))
 }
 
 #[cfg(test)]

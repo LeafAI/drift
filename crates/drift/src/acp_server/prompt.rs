@@ -140,6 +140,9 @@ impl AcpServer {
                 // that was never going to touch the provider at all.
                 let layout = session_project_layout(&state, &session_id).await;
                 let full = format!("{}\n\n{layout}", state.base_system_prompt());
+                if let Some(owner) = sender_epoch.owner() {
+                    state.session_manager.set_session_owner(&session_id, owner).await;
+                }
                 state
                     .session_manager
                     .add_message(&session_id, Message::System(full.as_str().into()))

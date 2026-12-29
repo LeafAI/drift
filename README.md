@@ -259,7 +259,10 @@ daemon's. It exits with an error if there is no daemon or the connection is lost
 On Linux and macOS, `drift acp --listen` also opens `~/.drift/run/acp-<port>.sock`, which only the same system user can use and
 which wants no login; `--attach` uses it for a daemon on its own machine. With `web.auth`, the sessions opened there belong to
 the first of `web.auth.host_owners`, or to the only user there is, who can see and use them in the browser. The port wants a
-login as before. A daemon elsewhere can be attached to only without a login: set `DRIFT_ATTACH_SECRET` to its
+login as before. Whose a session is, is saved with it, so it stays theirs when it is closed or drift restarts; sessions saved
+without an owner are for the host owners. This keeps web users out of each other's sessions in the browser, not on the machine:
+they all run as the daemon's system user, whose programs can read every session and can use the socket. Where users must be kept
+apart, use `multiuser`. A daemon elsewhere can be attached to only without a login: set `DRIFT_ATTACH_SECRET` to its
 `--listen-secret`.
 
 ### `drift notify` — Telling you when the daemon needs you

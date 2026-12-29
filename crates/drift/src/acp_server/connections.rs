@@ -1,6 +1,7 @@
 //! Which client connections are attached to which session.
 
 use super::*;
+use drift_core::SavedOwner;
 
 /// Identifies one physical ACP connection (one WebSocket socket, or the
 /// single stdio connection for the process's lifetime), independent of the
@@ -41,8 +42,13 @@ pub(crate) struct ConnectionMeta {
     pub(super) channel: drift_approval::ChannelId,
     /// The client is on this machine and has no login: it may give a session variables.
     local: AtomicBool,
+    /// The program that started this process, on its standard input: whose the sessions are
+    /// does not concern it.
+    operator: bool,
     /// Tells this connection from every other, for what goes when it does.
     id: u64,
+    /// Variables taken out of requests before they are read, by the number left in their place.
+    held: std::sync::Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 impl Default for ConnectionMeta {
@@ -62,6 +68,8 @@ impl ConnectionMeta {
             revoked: None,
             channel: drift_approval::ChannelId::fresh(),
             local: AtomicBool::new(false),
+            operator: false,
+            held: Default::default(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -75,12 +83,46 @@ impl ConnectionMeta {
         Self { trusted_local: true, ..Self::new(None) }
     }
 
+    /// The connection of the process's own standard input.
+    pub(crate) fn stdio() -> Self {
+        Self { local: AtomicBool::new(true), operator: true, ..Self::new(None) }
+    }
+
     pub(crate) fn mark_local(&self) {
         self.local.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn is_local(&self) -> bool {
         self.local.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes the variables out of a request and leaves a number there, so that nothing that
+    /// reads the request after this, and may log it, sees them. Kept only for a local client.
+    pub(crate) fn hold_env(&self, line: String) -> String {
+        if !line.contains(crate::acp_attach::ENV_META_KEY) {
+            return line;
+        }
+        let Ok(mut request) = serde_json::from_str::<serde_json::Value>(&line) else {
+            return line;
+        };
+        let Some(given) = request
+            .get_mut("params")
+            .and_then(|p| p.get_mut("_meta"))
+            .and_then(|m| m.get_mut(crate::acp_attach::ENV_META_KEY))
+        else {
+            return line;
+        };
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let number = held.len().to_string();
+        let env = std::mem::replace(given, number.clone().into());
+        if self.is_local() {
+            held.insert(number, variables(&env));
+        }
+        request.to_string()
+    }
+
+    pub(super) fn held_env(&self, number: &str) -> Option<Vec<(String, String)>> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).get(number).cloned()
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -171,8 +213,50 @@ impl Ending {
     }
 }
 
+/// The variables of a request that can be set on a process.
+fn variables(given: &serde_json::Value) -> Vec<(String, String)> {
+    given
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !name.is_empty() && !name.contains(['=', '\0']))
+        .filter_map(|(name, value)| {
+            let value = value.as_str().filter(|v| !v.contains('\0'))?;
+            Some((name.clone(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Who may see the saved sessions.
+pub(crate) struct OwnerPolicy {
+    pub(crate) sessions: SessionManager,
+    pub(crate) config: Arc<crate::config::DriftConfig>,
+}
+
+impl OwnerPolicy {
+    /// Whether `user` may use a session that was saved without an owner: with web users, only
+    /// the host owners, and whom the programs of this machine act for.
+    fn may_use_unowned(&self, user: Option<&str>) -> bool {
+        let web = &self.config.web;
+        !web.auth_users_configured()
+            || web.is_host_owner(user)
+            || web.local_owner().as_deref() == user
+    }
+}
+
+/// What became of what a connection brought to a session.
+pub(super) enum Registered {
+    Yes,
+    /// The connection had gone already; whether another has the session open.
+    Gone {
+        open_elsewhere: bool,
+    },
+}
+
 #[derive(Clone, Default)]
 pub struct ConnectionRegistry {
+    /// Absent where sessions have no owners to check, as in tests.
+    pub(super) policy: Option<Arc<OwnerPolicy>>,
     pub(super) inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
     pub(super) shared: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     pub(crate) prompts: crate::prompt_queue::PromptQueues,
@@ -200,17 +284,38 @@ impl ConnectionRegistry {
         self.launchers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Makes the session end with this connection, unless it was open elsewhere before.
-    pub(super) async fn end_with(&self, session_id: &str, epoch: &ConnectionEpoch) {
-        let open_elsewhere =
-            self.inner.lock().await.get(session_id).is_some_and(|entries| {
-                entries.iter().any(|entry| !Arc::ptr_eq(&entry.epoch, epoch))
-            });
+    /// A registry that keeps sessions to their owners.
+    pub(crate) fn with_policy(policy: OwnerPolicy) -> Self {
+        Self { policy: Some(Arc::new(policy)), ..Default::default() }
+    }
+
+    /// Gives the session what a connection brought: its variables, and if `ends`, that the
+    /// session ends with it, unless it was open elsewhere before. Nothing of a connection that
+    /// has gone is taken: what cleans up after it may have run already.
+    pub(super) async fn register(
+        &self,
+        session_id: &str,
+        epoch: &ConnectionEpoch,
+        ends: bool,
+        give: impl FnOnce(),
+    ) -> Registered {
+        // Held throughout: a connection is marked as gone under this lock.
+        let map = self.inner.lock().await;
+        let open_elsewhere = map
+            .get(session_id)
+            .is_some_and(|entries| entries.iter().any(|entry| !Arc::ptr_eq(&entry.epoch, epoch)));
         let mut launchers = self.launchers();
-        if !open_elsewhere || launchers.contains_key(session_id) {
+        if epoch.closed.load(Ordering::SeqCst) {
+            return Registered::Gone {
+                open_elsewhere: open_elsewhere || launchers.contains_key(session_id),
+            };
+        }
+        give();
+        if ends && (!open_elsewhere || launchers.contains_key(session_id)) {
             let of_session = launchers.entry(session_id.to_string()).or_default();
             of_session.entry(epoch.id()).or_insert_with(chrono::Utc::now);
         }
+        Registered::Yes
     }
 
     /// Forgets a connection that has gone, and says what of the sessions it launched ends with it:
@@ -444,16 +549,59 @@ impl ConnectionRegistry {
     }
 
     pub(super) fn known_foreign(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        self.foreign(session_id, epoch, |policy| policy.sessions.saved_owner(session_id))
+    }
+
+    /// [`Self::permits`] for a session whose saved owner is at hand, as in a listing.
+    pub(crate) fn permits_listed(
+        &self,
+        id: &str,
+        owner: Option<&str>,
+        epoch: &ConnectionEpoch,
+    ) -> bool {
+        if epoch.is_trusted_local() {
+            return true;
+        }
+        let saved =
+            |_: &OwnerPolicy| owner.map_or(SavedOwner::Nobody, |o| SavedOwner::User(o.to_string()));
+        !self.foreign(id, epoch, saved) && (!epoch.is_peer() || self.shared_with(id, epoch))
+    }
+
+    fn foreign(
+        &self,
+        session_id: &str,
+        epoch: &ConnectionEpoch,
+        saved: impl FnOnce(&OwnerPolicy) -> SavedOwner,
+    ) -> bool {
         if epoch.is_trusted_local() {
             return false;
         }
-        self.approvals.owner_of(session_id).is_some_and(|owner| owner.as_deref() != epoch.owner())
+        let user = epoch.owner();
+        let by_owner = match self.approvals.owner_of(session_id) {
+            Some(Some(owner)) => user != Some(owner.as_str()),
+            // No web user holds it in memory: what was saved decides, if it names one.
+            // Without web users there is nobody to keep a session from.
+            claimed => match self
+                .policy
+                .as_deref()
+                .filter(|p| !epoch.operator && p.config.web.auth_users_configured())
+                .map_or(SavedOwner::Unsaved, saved)
+            {
+                SavedOwner::User(owner) => user != Some(owner.as_str()),
+                _ if claimed.is_some() => user.is_some(),
+                SavedOwner::Nobody => {
+                    self.policy.as_ref().is_some_and(|p| !p.may_use_unowned(user))
+                }
+                SavedOwner::Unsaved => false,
+            },
+        };
+        by_owner
             || self
                 .shared
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(session_id)
-                .is_some_and(|owner| owner.as_deref() != epoch.owner())
+                .is_some_and(|owner| owner.as_deref() != user)
     }
 
     /// The broker that routes approval prompts for this registry's sessions.

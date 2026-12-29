@@ -100,9 +100,42 @@ struct Rig {
     addr: String,
     mock: MockServer,
     _server: Child,
+    options: Vec<String>,
+}
+
+fn serve(home: &std::path::Path, addr: &str, options: &[String]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--loop", "__e2e_none__"])
+        .args(options)
+        .args(["--listen", addr])
+        .env("HOME", home)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+impl Rig {
+    async fn restart(&mut self) {
+        self._server.kill().await.unwrap();
+        self._server = serve(self._home.path(), &self.addr, &self.options);
+        let url = format!("http://{}/status", self.addr);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while reqwest::get(&url).await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "server never came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 async fn rig() -> Rig {
+    rig_that(&["--no-session-persistence"]).await
+}
+
+async fn rig_that(options: &[&str]) -> Rig {
     let mock = mock_llm().await;
     let home = TempDir::new().unwrap();
     let (alice, mallory) = (hash("alice-pw").await, hash("mallory-pw").await);
@@ -119,23 +152,22 @@ async fn rig() -> Rig {
     )
     .unwrap();
     let addr = format!("127.0.0.1:{}", free_port().await);
-    let server = Command::new(env!("CARGO_BIN_EXE_drift"))
-        .args(["--log-level", "error", "acp", "--no-session-persistence", "--loop", "__e2e_none__"])
-        .args(["--listen", &addr])
-        .env("HOME", home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+    let server = serve(home.path(), &addr, &options);
     let url = format!("http://{addr}/status");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while reqwest::get(&url).await.is_err() {
         assert!(std::time::Instant::now() < deadline, "server never came up");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Rig { cwd: home.path().to_str().unwrap().into(), _home: home, addr, mock, _server: server }
+    Rig {
+        cwd: home.path().to_str().unwrap().into(),
+        _home: home,
+        addr,
+        mock,
+        _server: server,
+        options,
+    }
 }
 
 async fn login(addr: &str, user: &str, pw: &str) -> String {
@@ -557,4 +589,41 @@ async fn an_attached_session_needs_no_login_and_is_shared_with_its_web_user() {
             }
         }
     }
+}
+
+/// Who a session belongs to is saved with it: closing it, or a new daemon, does not give it away.
+#[tokio::test]
+async fn a_saved_session_stays_its_owners() {
+    let mut r = rig_that(&[]).await;
+    let ask = |id: i64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let answer = async |ws: &mut Ws, id: i64| {
+        read_until(ws, |v| (v["id"] == json!(id)).then(|| v.clone())).await
+    };
+    let mut alice = connect(&r.addr, &login(&r.addr, "alice", "alice-pw").await).await;
+    initialize(&mut alice).await;
+    let session = create_session(&mut alice, &r.cwd).await;
+    let open = json!({"sessionId": session, "cwd": r.cwd, "mcpServers": []});
+    send(&mut alice, ask(60, "session/close", json!({"sessionId": session}))).await;
+    assert!(answer(&mut alice, 60).await.get("error").is_none());
+
+    for restarted in [false, true] {
+        if restarted {
+            r.restart().await;
+        }
+        let mut mallory = connect(&r.addr, &login(&r.addr, "mallory", "mallory-pw").await).await;
+        initialize(&mut mallory).await;
+        send(&mut mallory, ask(61, "session/list", json!({}))).await;
+        let listed = answer(&mut mallory, 61).await;
+        assert!(!listed["result"].to_string().contains(&session), "{restarted}: {listed}");
+        for (id, method) in [(62, "session/load"), (63, "session/resume"), (64, "session/delete")] {
+            send(&mut mallory, ask(id, method, open.clone())).await;
+            let refused = answer(&mut mallory, id).await;
+            assert!(refused.get("error").is_some(), "{restarted} {method}: {refused}");
+        }
+    }
+    let mut alice = connect(&r.addr, &login(&r.addr, "alice", "alice-pw").await).await;
+    initialize(&mut alice).await;
+    send(&mut alice, ask(65, "session/load", open)).await;
+    let loaded = answer(&mut alice, 65).await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
 }

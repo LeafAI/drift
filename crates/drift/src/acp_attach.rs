@@ -79,7 +79,20 @@ pub(crate) async fn run(
     env: BTreeMap<String, String>,
 ) -> Result<(), String> {
     #[cfg(unix)]
-    if let Some(socket) = local_socket(target).await {
+    let socket = local_socket(target).await;
+    #[cfg(not(unix))]
+    let socket: Option<()> = None;
+    // Variables such as a token go only to a daemon that is known to be this user's: over TCP
+    // they would go to whatever holds the port.
+    if socket.is_none() && !env.is_empty() {
+        return Err(
+            "--attach-env needs the socket of a drift daemon of this user on this machine. \
+                    Is `drift acp --listen` running?"
+                .to_string(),
+        );
+    }
+    #[cfg(unix)]
+    if let Some(socket) = socket {
         let request = "ws://localhost/acp".into_client_request().map_err(|e| e.to_string())?;
         let ws = tokio::time::timeout(CONNECT, tokio_tungstenite::client_async(request, socket))
             .await

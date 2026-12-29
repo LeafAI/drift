@@ -2217,8 +2217,9 @@ async fn attach_env_is_for_one_session_and_is_never_written_down() {
         }
         let mut bridge = bridge
             .arg("acp")
-            .env("HOME", own.path())
-            .env("USERPROFILE", own.path())
+            // The daemon's own home: variables go only over its socket.
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
             .env("MULTICA_TOKEN", TOKEN)
             .env("NOT_NAMED", "other")
             .stdin(Stdio::piped())
@@ -2393,4 +2394,78 @@ async fn a_session_ends_with_the_attached_client_that_launched_it() {
         let said = session_rpc(&mut web, 3, "session/prompt", prompt(&session, "hi".into())).await;
         assert_eq!(said["result"]["stopReason"], "end_turn", "{case}: {said}");
     }
+}
+
+/// Without the daemon's socket a token is not sent at all: whatever holds the port could be anyone.
+#[cfg(unix)]
+#[tokio::test]
+async fn variables_are_never_sent_over_tcp() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let heard = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; 4096];
+        let n = stream.read(&mut bytes).await.unwrap_or(0);
+        String::from_utf8_lossy(&bytes[..n]).into_owned()
+    });
+    let home = tempfile::tempdir().unwrap();
+    let mut relay = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--attach", &addr, "--attach-env", "MULTICA_*"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("MULTICA_TOKEN", "s3cr3t")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), relay.wait()).await;
+    assert!(!status.expect("the relay went on").unwrap().success());
+    assert!(!heard.is_finished(), "something was sent to the listener");
+}
+
+/// A request the daemon cannot read is logged by the protocol library, without the variables.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_malformed_request_does_not_put_variables_in_the_log() {
+    const TOKEN: &str = "s3cr3t-in-a-bad-request";
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let _daemon = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "trace", "acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_port(&addr).await;
+    let mut relay = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--attach", &addr, "--attach-env", "MULTICA_*"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("MULTICA_TOKEN", TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = relay.stdin.take().unwrap();
+    let mut reader = BufReader::new(relay.stdout.take().unwrap());
+    // No `cwd`.
+    send_stdio(&mut stdin, 1, "session/new", json!({"mcpServers": []})).await;
+    let answer: Value =
+        read_until_stdio(&mut reader, |v| (v["id"] == json!(1)).then(|| v.clone())).await;
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert!(!answer.to_string().contains(TOKEN), "{answer}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let log = std::fs::read_to_string(home.path().join(".drift/drift.log")).unwrap();
+    assert!(log.contains("session/new"), "nothing was logged to look in");
+    assert!(!log.contains(TOKEN));
 }

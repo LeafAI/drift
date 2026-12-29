@@ -538,6 +538,7 @@ pub(crate) fn import_claude_session(
             // storage path in the first place.
             cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
             project_id: None,
+            owner: None,
         })
         .map_err(|e| format!("failed to write session metadata: {e}"))?;
 

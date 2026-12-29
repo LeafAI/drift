@@ -899,6 +899,7 @@ mod tests {
                 mode: None,
                 config: HashMap::new(),
                 project_id: None,
+                owner: None,
             },
             message_count: 0,
             last_activity_at: None,
