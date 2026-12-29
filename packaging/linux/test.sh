@@ -31,6 +31,7 @@ for root in "$stage/deb" "$stage/rpm"; do
     grep -Fx 'ExecStart=/usr/bin/drift acp --listen 127.0.0.1:8765 --stream' "$unit/drift.service"
     grep -Fx 'ConditionUser=!root' "$unit/drift.service"
     grep -Fx 'Restart=always' "$unit/drift.service"
+    grep -Fx 'OOMPolicy=continue' "$unit/drift.service"
 done
 
 # An upgrade leaves a running daemon alone, a first installation starts one, a removal stops it.
