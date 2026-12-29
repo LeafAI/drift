@@ -190,7 +190,9 @@ async fn list_owner_scoped_entries(
     }
     entries
         .into_iter()
-        .filter(|e| state.connections.permits(&e.metadata.id, epoch))
+        .filter(|e| {
+            state.connections.permits_listed(&e.metadata.id, e.metadata.owner.as_deref(), epoch)
+        })
         .map(|e| (e.metadata.id, e.metadata.cwd))
         .collect()
 }

@@ -200,7 +200,8 @@ impl AcpServer {
         let sessions = {
             let mut infos = Vec::with_capacity(entries.len());
             for entry in entries {
-                if !state.connections.permits(&entry.metadata.id, &epoch) {
+                let owner = entry.metadata.owner.as_deref();
+                if !state.connections.permits_listed(&entry.metadata.id, owner, &epoch) {
                     continue;
                 }
                 // A session created before per-session cwd tracking

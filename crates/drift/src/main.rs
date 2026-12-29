@@ -3265,6 +3265,7 @@ mod tests {
                 mode: None,
                 config: Default::default(),
                 cwd: Some("/tmp/proj-a".to_string()),
+                owner: None,
             },
             last_activity_at: None,
             message_count: 3,

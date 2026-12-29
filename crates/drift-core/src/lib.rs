@@ -45,6 +45,7 @@ pub use project::{
     UpdateProjectInput,
 };
 pub use replay::ProviderReplay;
+pub use session::SavedOwner;
 pub use session::{
     LoadOutcome, NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session,
     SessionBrief, SessionManager, SessionTokenUsage, ToolCatalog,

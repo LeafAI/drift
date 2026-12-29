@@ -317,6 +317,7 @@ mod tests {
             config: Default::default(),
             cwd: None,
             project_id: None,
+            owner: None,
         }
     }
 

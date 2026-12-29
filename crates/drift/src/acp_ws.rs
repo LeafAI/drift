@@ -307,7 +307,7 @@ async fn serve_local(
 struct Admitted {
     session: Option<Arc<dyn LiveSession>>,
     owner: Option<String>,
-    /// A program on this machine that needed no login: it may give a session variables.
+    /// Came over the socket of this user: it may give a session variables.
     local: bool,
 }
 
@@ -505,8 +505,8 @@ where
     };
 
     let owner = session.as_ref().map(|s| s.owner().to_string());
-    let local = owner.is_none() && crate::ws_access::is_loopback(&SocketAddr::new(client.ip, 0));
-    let admitted = Admitted { session, owner, local };
+    // Not local, wherever it seems to come from: a tunnel or a proxy of this machine looks so too.
+    let admitted = Admitted { session, owner, local: false };
     run_connection(head, stream, peer, admitted, keepalive, link).await
 }
 

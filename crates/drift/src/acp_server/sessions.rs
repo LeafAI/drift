@@ -324,7 +324,6 @@ impl AcpServer {
                 .await
         };
 
-        Self::take_attach_meta(&state, &session.id, req.meta.as_ref(), &epoch).await;
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory. Tool
@@ -362,7 +361,10 @@ impl AcpServer {
         if epoch.is_peer() {
             state.connections.share_session(&session.id.0, epoch.owner(), true).await;
         }
-        state.connections.insert(session.id.0.clone(), epoch, connection.clone()).await;
+        if let Some(owner) = epoch.owner() {
+            state.session_manager.set_session_owner(&session.id, owner).await;
+        }
+        state.connections.insert(session.id.0.clone(), epoch.clone(), connection.clone()).await;
 
         if let Some(ref pid) = validated_project_id {
             let sid = DriftSessionId(session.id.0.clone());
@@ -375,6 +377,7 @@ impl AcpServer {
         }
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
+        Self::take_attach_meta(&state, &session.id, req.meta.as_ref(), &epoch).await;
         let mode_state = Self::build_session_mode_state(&state, &session.id.0).await;
         let acp_session_id: SessionId = session.id.0.clone().into();
         let mut response = NewSessionResponse::new(acp_session_id.clone()).modes(Some(mode_state));
@@ -568,39 +571,35 @@ impl AcpServer {
     }
 
     /// Takes what `drift acp --attach` puts in a request for a session: whether the session ends
-    /// with the connection, and the variables of `--attach-env`.
-    async fn take_attach_meta(
+    /// with the connection, and the variables of `--attach-env`. To be called when nothing more
+    /// is to be done to the session, which ends here if the connection has gone meanwhile.
+    pub(super) async fn take_attach_meta(
         state: &ServerState,
         id: &DriftSessionId,
         meta: Option<&serde_json::Map<String, serde_json::Value>>,
         epoch: &ConnectionEpoch,
     ) {
-        if meta.and_then(|m| m.get(crate::acp_attach::END_META_KEY))
-            == Some(&serde_json::Value::Bool(true))
-        {
-            state.connections.end_with(&id.0, epoch).await;
-        }
-        let Some(given) = meta.and_then(|m| m.get(crate::acp_attach::ENV_META_KEY)) else {
+        let ends = meta.and_then(|m| m.get(crate::acp_attach::END_META_KEY))
+            == Some(&serde_json::Value::Bool(true));
+        // The variables themselves were taken out of the request as it arrived.
+        let env = meta
+            .and_then(|m| m.get(crate::acp_attach::ENV_META_KEY))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|number| epoch.held_env(number));
+        if !ends && env.is_none() {
             return;
+        }
+        let give = || {
+            if let Some(env) = env {
+                state.session_manager.set_session_env(id, epoch.id(), env);
+            }
         };
-        if !epoch.is_local() {
-            tracing::warn!(
-                "session {}: variables are taken only from a program on this machine",
-                id.0
-            );
-            return;
+        if let Registered::Gone { open_elsewhere: false } =
+            state.connections.register(&id.0, epoch, ends, give).await
+            && ends
+        {
+            Self::end_launched_session(state, id).await;
         }
-        let env = given
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(name, _)| !name.is_empty() && !name.contains(['=', '\0']))
-            .filter_map(|(name, value)| {
-                let value = value.as_str().filter(|v| !v.contains('\0'))?;
-                Some((name.clone(), value.to_string()))
-            })
-            .collect();
-        state.session_manager.set_session_env(id, epoch.id(), env);
     }
 
     /// Returns whether a session with `raw_id` can be loaded: it is already in

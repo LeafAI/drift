@@ -332,9 +332,9 @@ async fn a_launcher_that_goes_stops_everything_its_session_had_going() {
 
     // The next launcher comes before the first has gone: what the first had going stops, and the
     // session ends with the last of them.
-    state.connections.end_with(&id.0, &first).await;
+    state.connections.register(&id.0, &first, true, || {}).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    state.connections.end_with(&id.0, &second).await;
+    state.connections.register(&id.0, &second, true, || {}).await;
     let (_, later, _) = manager.register_background_task(&id, "shell_exec", "y".into()).await;
     AcpServer::remove_connections_for_epoch(&state, &first).await;
     assert!(wakeup.is_cancelled() && delegation.is_cancelled() && nested.is_cancelled());
@@ -344,4 +344,36 @@ async fn a_launcher_that_goes_stops_everything_its_session_had_going() {
     assert!(later.is_cancelled());
     assert!(!manager.session_exists(&id).await);
     assert!(!others.is_cancelled() && manager.session_exists(&other).await);
+}
+
+#[tokio::test]
+async fn a_launcher_that_left_while_its_session_was_being_made_leaves_nothing() {
+    let state = crate::acp_server::tests_support::state();
+    let manager = state.session_manager.clone();
+    let id = manager.create_session("a".into()).await.id;
+    let epoch = ConnectionEpoch::new(ConnectionMeta::default());
+    epoch.mark_local();
+    let line = json!({"params": {"_meta": {"cc.leafai/env": {"TASK_TOKEN": "s3cr3t"}}}});
+    let line = epoch.hold_env(line.to_string());
+    assert!(!line.contains("s3cr3t"), "{line}");
+    let mut request: Value = serde_json::from_str(&line).unwrap();
+    let meta = request["params"]["_meta"].as_object_mut().unwrap();
+    meta.insert("cc.leafai/endOnDisconnect".into(), true.into());
+
+    // The connection is cleaned up before the request that opens the session gets this far.
+    AcpServer::remove_connections_for_epoch(&state, &epoch).await;
+    AcpServer::take_attach_meta(&state, &id, Some(meta), &epoch).await;
+    assert!(!manager.session_exists(&id).await);
+    assert!(manager.session_env(&id).is_empty());
+}
+
+#[test]
+fn variables_of_a_client_that_is_not_local_are_taken_out_and_dropped() {
+    let epoch = ConnectionEpoch::new(ConnectionMeta::default());
+    let line = json!({"params": {"_meta": {"cc.leafai/env": {"A": "s3cr3t"}}}}).to_string();
+    let line = epoch.hold_env(line);
+    assert!(!line.contains("s3cr3t"), "{line}");
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let number = request["params"]["_meta"]["cc.leafai/env"].as_str().unwrap();
+    assert!(epoch.held_env(number).is_none());
 }
