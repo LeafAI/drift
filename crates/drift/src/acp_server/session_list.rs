@@ -47,7 +47,7 @@ impl AcpServer {
         }
         let lifecycle_lock = state.session_manager.turn_guard(session_id).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
-        Self::stop_session_work(state, session_id).await;
+        Self::stop_session_work(state, session_id, Ending::All).await;
         // A launcher that opened it just before the freeze goes on with it.
         if !state.connections.has_launcher(&session_id.0) {
             Self::end_session(state, session_id, "close").await;
@@ -56,15 +56,26 @@ impl AcpServer {
 
     /// Stops the background tasks, wake-ups and delegations of a session, and those of its
     /// delegations.
-    async fn stop_session_work(state: &ServerState, session_id: &DriftSessionId) {
-        let mut sessions = vec![session_id.clone()];
-        while let Some(id) = sessions.pop() {
-            for delegation in state.session_manager.list_delegations(&id).await {
-                // One that has finished has nothing to stop.
-                let _ = state.session_manager.cancel_delegation(&id, &delegation.id).await;
-                sessions.push(delegation.sub_session_id);
+    pub(super) async fn stop_session_work(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        ending: Ending,
+    ) {
+        let manager = &state.session_manager;
+        let mut sessions = vec![(session_id.clone(), ending)];
+        while let Some((id, ending)) = sessions.pop() {
+            for delegation in manager.list_delegations(&id).await {
+                if ending.covers(delegation.started_at) {
+                    // One that has finished has nothing to stop.
+                    let _ = manager.cancel_delegation(&id, &delegation.id).await;
+                    sessions.push((delegation.sub_session_id, Ending::All));
+                }
             }
-            state.session_manager.cancel_all_background_tasks(&id).await;
+            for task in manager.list_background_tasks(&id).await {
+                if ending.covers(task.started_at) {
+                    let _ = manager.cancel_background_task(&id, &task.id).await;
+                }
+            }
         }
     }
 

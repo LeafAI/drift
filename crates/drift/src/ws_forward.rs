@@ -199,6 +199,12 @@ pub fn build_ssh_args(spec: &ForwardSpec) -> Vec<String> {
         "ServerAliveInterval=30".to_string(),
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
+        // With a shared connection (ControlMaster, ControlPersist) ssh hands the tunnel to another
+        // process and exits at once; the tunnel then goes when that process does.
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "ControlPath=none".to_string(),
     ];
     if let Some(port) = spec.ssh_port {
         args.push("-p".to_string());
@@ -455,6 +461,8 @@ mod tests {
         assert!(args.contains(&"TCPKeepAlive=yes".to_string()));
         assert!(args.contains(&"ServerAliveInterval=30".to_string()));
         assert!(args.contains(&"ServerAliveCountMax=3".to_string()));
+        assert!(args.contains(&"ControlMaster=no".to_string()));
+        assert!(args.contains(&"ControlPath=none".to_string()));
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"-i".to_string()));

@@ -249,13 +249,18 @@ drift acp --attach --attach-env 'MULTICA_*,TMPDIR,PATH'
 
 The daemon gives them to the commands, scripts' tool calls, tool hooks and `!` escapes of that session and of its
 delegations, and to nothing else. It keeps them in memory, drops them when the connection ends, and takes them only from a
-client on this machine without a login. MCP servers, the `shell` module of Drift Script and workflow steps do not get them.
+program on its own machine. MCP servers, the `shell` module of Drift Script and workflow steps do not get them.
 Options mean the same before and after `acp`, except that `--attach` written just before it needs its `=`, as in
 `--attach=127.0.0.1:8765`.
 
 The process only relays stdio to the daemon: sessions, configuration, the vault, tools and whether output is streamed are the
-daemon's. Set `DRIFT_ATTACH_SECRET` to a daemon's `--listen-secret`; a daemon that wants a user login cannot be attached to. It
-exits with an error if there is no daemon or the connection is lost.
+daemon's. It exits with an error if there is no daemon or the connection is lost.
+
+On Linux and macOS, `drift acp --listen` also opens `~/.drift/run/acp-<port>.sock`, which only the same system user can use and
+which wants no login; `--attach` uses it for a daemon on its own machine. With `web.auth`, the sessions opened there belong to
+the first of `web.auth.host_owners`, or to the only user there is, who can see and use them in the browser. The port wants a
+login as before. A daemon elsewhere can be attached to only without a login: set `DRIFT_ATTACH_SECRET` to its
+`--listen-secret`.
 
 ### `drift run` — Drift Script Runner
 

@@ -465,30 +465,73 @@ async fn exchange_refresh(provider: &Provider, refresh_token: &str) -> Result<To
     .await
 }
 
-async fn post_token(provider: &Provider, fields: &[(&str, &str)]) -> Result<TokenSet, ()> {
-    let client = reqwest::Client::builder()
+/// A connection that cannot be made is given up soon, so that there is time to try again.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const CONNECT_ATTEMPTS: u32 = 3;
+
+fn client() -> Result<reqwest::Client, ()> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|_| ())?;
+        .map_err(|_| ())
+}
+
+/// Sends a request, again if there was no connection: nothing was sent then, so a code that can be
+/// used once is still good. Says in the log why it failed, never what was sent.
+async fn send(
+    provider: &Provider,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ()> {
+    let mut attempt = 1;
+    loop {
+        match request.try_clone().ok_or(())?.send().await {
+            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) => {
+                let (name, status) = (provider.name, response.status());
+                tracing::warn!("sign-in: {name} answered {status}");
+                return Err(());
+            }
+            Err(e) => {
+                let again = e.is_connect() && attempt < CONNECT_ATTEMPTS;
+                let why = if e.is_connect() {
+                    "no connection"
+                } else if e.is_timeout() {
+                    "no answer in time"
+                } else {
+                    "the request failed"
+                };
+                tracing::warn!("sign-in: {}: {why} (attempt {attempt})", provider.name);
+                if !again {
+                    return Err(());
+                }
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
+async fn post_token(provider: &Provider, fields: &[(&str, &str)]) -> Result<TokenSet, ()> {
+    let client = client()?;
     let body = fields
         .iter()
         .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let response = client
+    let request = client
         .post(&provider.token_url)
         .header("accept", "application/json")
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| ())?;
-    if !response.status().is_success() {
-        return Err(());
-    }
+        .body(body);
+    let response = send(provider, request).await?;
     let value: serde_json::Value = response.json().await.map_err(|_| ())?;
-    let access_token = value.get("access_token").and_then(|v| v.as_str()).ok_or(())?.to_string();
+    let Some(access_token) = value.get("access_token").and_then(|v| v.as_str()) else {
+        tracing::warn!("sign-in: {} gave no access token", provider.name);
+        return Err(());
+    };
+    let access_token = access_token.to_string();
     if access_token.is_empty() {
         return Err(());
     }
@@ -501,22 +544,13 @@ async fn post_token(provider: &Provider, fields: &[(&str, &str)]) -> Result<Toke
 }
 
 async fn fetch_subject(provider: &Provider, access_token: &str) -> Result<String, ()> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| ())?;
-    let response = client
+    let client = client()?;
+    let request = client
         .get(&provider.userinfo_url)
         .header("authorization", format!("Bearer {access_token}"))
         .header("accept", "application/json")
-        .header("user-agent", "drift")
-        .send()
-        .await
-        .map_err(|_| ())?;
-    if !response.status().is_success() {
-        return Err(());
-    }
+        .header("user-agent", "drift");
+    let response = send(provider, request).await?;
     let value: serde_json::Value = response.json().await.map_err(|_| ())?;
     let subject = match provider.subject {
         Subject::Sub => value.get("sub").and_then(|v| v.as_str()).map(str::to_string),
@@ -798,6 +832,38 @@ mod tests {
         let session = header(&response, "Set-Cookie");
         assert!(session.contains("drift_session="));
         assert!(auth.user_for_cookie(Some(&session), Instant::now()).as_deref() == Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_survives_a_connection_that_cannot_be_made_at_first() {
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let mut broker = settings().into_broker().unwrap();
+        broker.providers[0].token_url = format!("http://{addr}/token");
+        let provider = &broker.providers[0];
+        assert!(exchange_code(provider, "c", "r", "v").await.is_err(), "nobody listens");
+
+        // Takes the first connections only when the client has given up on one.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let late = async {
+            tokio::task::yield_now().await;
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(addr).unwrap();
+            let listener = socket.listen(8).unwrap();
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let body = r#"{"access_token":"a"}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, answer.as_bytes()).await;
+        };
+        let (token, ()) = tokio::join!(exchange_code(provider, "c", "r", "v"), late);
+        assert_eq!(token.map(|t| t.access_token), Ok("a".to_string()));
     }
 
     #[tokio::test]

@@ -37,6 +37,8 @@ mod followup;
 mod generation_watch;
 pub(crate) mod input_acp;
 pub(crate) mod input_source;
+#[cfg(unix)]
+mod local_socket;
 pub mod log_writer;
 mod loop_diagnostics;
 pub mod memory_tools;
@@ -1171,7 +1173,21 @@ fn build_serve_options(
     args: &AcpArgs,
     cfg: &config::DriftConfig,
 ) -> Result<acp_ws::ServeOptions, String> {
-    build_browser_serve_options(addr, &BrowserOptions::from_acp(args), cfg)
+    #[allow(unused_mut)]
+    let mut options = build_browser_serve_options(addr, &BrowserOptions::from_acp(args), cfg)?;
+    #[cfg(unix)]
+    {
+        let owner = options.gate.is_some().then(|| cfg.web.local_owner()).flatten();
+        if options.gate.is_some() && owner.is_none() {
+            tracing::warn!(
+                "sessions of `drift acp --attach` will not be seen in the browser: name their user \
+                 first in web.auth.host_owners"
+            );
+        }
+        options.local =
+            local_socket::path(addr.port()).map(|path| local_socket::LocalSocket { path, owner });
+    }
+    Ok(options)
 }
 
 pub(crate) fn build_browser_serve_options(
@@ -1243,6 +1259,8 @@ pub(crate) fn build_browser_serve_options(
         gate,
         web,
         audit_log,
+        #[cfg(unix)]
+        local: None,
     })
 }
 

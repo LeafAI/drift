@@ -153,14 +153,33 @@ pub(super) struct ConnectionEntry {
 
 pub(super) type ConnectionEntries = Vec<ConnectionEntry>;
 
+type Launchers = std::collections::BTreeMap<u64, chrono::DateTime<chrono::Utc>>;
+
+/// What of a session's work ends.
+#[derive(Clone, Copy)]
+pub(super) enum Ending {
+    All,
+    Before(chrono::DateTime<chrono::Utc>),
+}
+
+impl Ending {
+    pub(super) fn covers(self, started_at: chrono::DateTime<chrono::Utc>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Before(next) => started_at < next,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ConnectionRegistry {
     pub(super) inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
     pub(super) shared: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     pub(crate) prompts: crate::prompt_queue::PromptQueues,
-    /// The connections that a session ends with, by [`ConnectionMeta::id`]: it ends when the last
-    /// of them does. A session that is not here outlives its connections.
-    launchers: Arc<std::sync::Mutex<HashMap<String, std::collections::BTreeSet<u64>>>>,
+    /// The connections that a session ends with, by [`ConnectionMeta::id`], and when each opened
+    /// it: it ends when the last of them does. One with none left is ending. A session that is
+    /// not here outlives its connections.
+    launchers: Arc<std::sync::Mutex<HashMap<String, Launchers>>>,
     /// Who may answer an approval prompt for each session. Kept beside the
     /// connection list because both change at the same moments: a connection
     /// attaching to a session, and a connection closing.
@@ -177,9 +196,7 @@ impl ConnectionRegistry {
             .is_some_and(|owner| owner.as_deref() == epoch.owner())
     }
 
-    fn launchers(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, std::collections::BTreeSet<u64>>> {
+    fn launchers(&self) -> std::sync::MutexGuard<'_, HashMap<String, Launchers>> {
         self.launchers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -191,24 +208,26 @@ impl ConnectionRegistry {
             });
         let mut launchers = self.launchers();
         if !open_elsewhere || launchers.contains_key(session_id) {
-            launchers.entry(session_id.to_string()).or_default().insert(epoch.id());
+            let of_session = launchers.entry(session_id.to_string()).or_default();
+            of_session.entry(epoch.id()).or_insert_with(chrono::Utc::now);
         }
     }
 
-    /// Forgets a connection that has gone, and says which sessions end with it.
-    fn take_ending(&self, epoch: &ConnectionEpoch) -> Vec<String> {
-        let mut ending = Vec::new();
-        self.launchers().retain(|session_id, ids| {
-            if ids.remove(&epoch.id()) && ids.is_empty() {
-                ending.push(session_id.clone());
-            }
-            !ids.is_empty()
+    /// Forgets a connection that has gone, and says what of the sessions it launched ends with it:
+    /// everything, or what was started before the next launcher came. That one may be here before
+    /// it is noticed that this one has gone.
+    fn take_ending(&self, epoch: &ConnectionEpoch) -> Vec<(String, Ending)> {
+        let mut launchers = self.launchers();
+        let left = launchers.iter_mut().filter_map(|(session_id, of_session)| {
+            of_session.remove(&epoch.id())?;
+            let next = of_session.values().min().copied();
+            Some((session_id.clone(), next.map_or(Ending::All, Ending::Before)))
         });
-        ending
+        left.collect()
     }
 
     pub(super) fn has_launcher(&self, session_id: &str) -> bool {
-        self.launchers().contains_key(session_id)
+        self.launchers().get(session_id).is_some_and(|of_session| !of_session.is_empty())
     }
 
     pub(crate) fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
@@ -541,8 +560,12 @@ impl AcpServer {
     pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
         state.connections.remove_epoch(epoch).await;
         state.session_manager.drop_env_given_by(epoch.id());
-        for session_id in state.connections.take_ending(epoch) {
-            Self::end_launched_session(state, &DriftSessionId(session_id)).await;
+        for (session_id, ending) in state.connections.take_ending(epoch) {
+            let session_id = DriftSessionId(session_id);
+            match ending {
+                Ending::All => Self::end_launched_session(state, &session_id).await,
+                Ending::Before(_) => Self::stop_session_work(state, &session_id, ending).await,
+            }
         }
     }
 }

@@ -330,14 +330,18 @@ async fn a_launcher_that_goes_stops_everything_its_session_had_going() {
         manager.register_delegation(&id, "1".into(), sub.clone(), "p".into(), None).await;
     let (_, nested, _) = manager.register_background_task(&sub, "shell_exec", "x".into()).await;
 
-    // Two launchers have it open: it ends with the last of them.
+    // The next launcher comes before the first has gone: what the first had going stops, and the
+    // session ends with the last of them.
     state.connections.end_with(&id.0, &first).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
     state.connections.end_with(&id.0, &second).await;
+    let (_, later, _) = manager.register_background_task(&id, "shell_exec", "y".into()).await;
     AcpServer::remove_connections_for_epoch(&state, &first).await;
-    assert!(manager.session_exists(&id).await && !wakeup.is_cancelled());
+    assert!(wakeup.is_cancelled() && delegation.is_cancelled() && nested.is_cancelled());
+    assert!(manager.session_exists(&id).await && !later.is_cancelled());
 
     AcpServer::remove_connections_for_epoch(&state, &second).await;
-    assert!(wakeup.is_cancelled() && delegation.is_cancelled() && nested.is_cancelled());
+    assert!(later.is_cancelled());
     assert!(!manager.session_exists(&id).await);
     assert!(!others.is_cancelled() && manager.session_exists(&other).await);
 }

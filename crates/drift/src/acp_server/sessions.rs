@@ -585,7 +585,7 @@ impl AcpServer {
         };
         if !epoch.is_local() {
             tracing::warn!(
-                "session {}: variables are taken only from a client on this machine without a login",
+                "session {}: variables are taken only from a program on this machine",
                 id.0
             );
             return;

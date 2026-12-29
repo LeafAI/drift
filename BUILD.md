@@ -109,8 +109,10 @@ make linux-test
 To reuse a static release executable, pass `LINUX_BIN=/path/to/drift`.
 The packages install `/usr/bin/drift` and a systemd user unit, enabled at login.
 On hosts supporting `systemctl --user --machine=user@.host`, the package also
-tries to reload active user sessions immediately. To start it manually or check
-logs, run these commands as the signed-in user.
+tries to start the service in active user sessions immediately. An upgrade never
+restarts a daemon that is running, since that would interrupt its sessions: it
+keeps the previous version until you restart it. To do that or check logs, run
+these commands as the signed-in user.
 
 ```sh
 systemctl --user daemon-reload
@@ -164,8 +166,11 @@ separate loopback port. The test leaves the installed service alone.
 
 Before opening the package, stop any manually started listener on port 8765.
 Installer requires administrator privileges to install `/usr/local/bin/drift`
-and `/Library/LaunchAgents/com.leafai.drift.plist`. It loads or reloads the
-agent for the current GUI user. If nobody is signed in, it starts at login.
+and `/Library/LaunchAgents/com.leafai.drift.plist`. It loads the agent
+for the current GUI user. If nobody is signed in, it starts at login. An upgrade
+never restarts an agent that is running, since that would interrupt its sessions:
+it keeps the previous version, and the previous LaunchAgent definition, until you
+restart it.
 
 The LaunchAgent runs the following command from the user's home directory,
 using their `~/.drift/config.yaml`. The installer leaves user settings intact.
