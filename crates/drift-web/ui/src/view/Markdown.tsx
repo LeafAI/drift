@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { renderMarkdown, type Block, type Inline } from "../lib/markdown";
+import { CopyActions } from "./CopyActions";
 
 /**
  * Renders the sanitised tree from lib/markdown as React elements.
@@ -31,6 +32,18 @@ function Inlines({ nodes }: { nodes: readonly Inline[] }): ReactNode {
   });
 }
 
+function CodeBlock({ lang, text }: { lang: string; text: string }) {
+  const code = useRef<HTMLPreElement>(null);
+  return (
+    <div className="code-block">
+      <pre ref={code} data-lang={lang || undefined}><code>{text}</code></pre>
+      <div className="code-actions">
+        <CopyActions text={text} target={() => code.current} label={lang || "Code"} file="drift-code.png" />
+      </div>
+    </div>
+  );
+}
+
 function Blocks({ blocks }: { blocks: readonly Block[] }): ReactNode {
   return blocks.map((b, i) => {
     switch (b.t) {
@@ -41,7 +54,7 @@ function Blocks({ blocks }: { blocks: readonly Block[] }): ReactNode {
         return <H key={i}><Inlines nodes={b.children} /></H>;
       }
       case "code":
-        return <pre key={i} data-lang={b.lang || undefined}><code>{b.text}</code></pre>;
+        return <CodeBlock key={i} lang={b.lang} text={b.text} />;
       case "quote":
         return <blockquote key={i}><Blocks blocks={b.children} /></blockquote>;
       case "list": {
