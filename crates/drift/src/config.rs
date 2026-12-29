@@ -483,6 +483,11 @@ pub struct WebForwardConfig {
     /// sign the tunnel connection instead of reading a private key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_socket: Option<std::path::PathBuf>,
+
+    /// Proxy for the SSH connection, instead of the one in the SSH config:
+    /// `socks5://host:port`, `http://host:port`, or `none` for no proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl WebConfig {

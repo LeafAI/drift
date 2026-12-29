@@ -57,6 +57,7 @@ mod session_history;
 mod session_lanes;
 pub mod shell_escape;
 pub mod slash;
+mod ssh_proxy;
 mod stall_detector;
 #[cfg(feature = "multiuser")]
 pub(crate) mod supervisor;
@@ -159,6 +160,10 @@ enum Commands {
     /// Keep drift's own API keys encrypted behind a passphrase
     #[cfg(feature = "vault")]
     Vault(vault::VaultArgs),
+
+    /// What ssh runs to reach the relay through `web.forward.proxy`
+    #[command(hide = true)]
+    SshProxy(ssh_proxy::ProxyArgs),
 
     /// Run the `notify.command` of config.yaml, to try it out
     Notify(notify::NotifyArgs),
@@ -551,6 +556,12 @@ pub(crate) struct AcpArgs {
     /// Overrides `web.forward.agent_socket`.
     #[arg(long, value_name = "SOCK", requires = "listen")]
     forward_agent_socket: Option<std::path::PathBuf>,
+
+    /// Proxy for the reverse port forward's SSH connection, instead of the one
+    /// in the SSH config: `socks5://host:port`, `http://host:port`, or `none`
+    /// to connect directly. Overrides `web.forward.proxy`.
+    #[arg(long, value_name = "URL", requires = "listen")]
+    forward_proxy: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -653,6 +664,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Auth(args)) => run_auth(args).await,
         #[cfg(feature = "vault")]
         Some(Commands::Vault(args)) => vault::run(args),
+        Some(Commands::SshProxy(args)) => Ok(ssh_proxy::run(&args).await?),
         Some(Commands::Notify(args)) => Ok(notify::run(&args)?),
         Some(Commands::Usage(args)) => usage::run(args).await,
         Some(Commands::Keygen) => run_keygen().await,
@@ -1038,10 +1050,16 @@ async fn serve_until_stopped(
     args: &AcpArgs,
     cfg: &config::DriftConfig,
 ) -> Result<(), Box<dyn Error>> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut serving = std::pin::pin!(serve_transports(server, args, cfg, &stop));
     tokio::select! {
-        result = serve_transports(server, args, cfg) => result,
+        result = &mut serving => result,
         () = wait_for_stop_signal() => {
             tracing::info!("stop signal received; shutting down");
+            // An SSH tunnel is a process of its own: left behind, it would keep the remote port
+            // from the next drift.
+            stop.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
             Ok(())
         }
     }
@@ -1075,6 +1093,7 @@ async fn serve_transports(
     server: &acp_server::AcpServer,
     args: &AcpArgs,
     cfg: &config::DriftConfig,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn Error>> {
     match args.listen {
         // Dual-transport mode: `--listen` is additive, not exclusive. Both
@@ -1100,6 +1119,7 @@ async fn serve_transports(
                 ssh_port: args.forward_ssh_port,
                 identity_file: args.forward_identity.clone(),
                 agent_socket: args.forward_agent_socket.clone(),
+                proxy: args.forward_proxy.clone(),
             };
             let forward_spec = ws_forward::resolve_forward_spec(
                 addr,
@@ -1107,7 +1127,7 @@ async fn serve_transports(
                 cfg.web.forward.as_ref(),
                 serve_options.gate.is_some(),
             )?;
-            let forward_stop = tokio_util::sync::CancellationToken::new();
+            let forward_stop = stop.child_token();
             let forward_task = forward_spec.map(|spec| {
                 let stop = forward_stop.clone();
                 tokio::spawn(ws_forward::run(spec, stop))
@@ -1119,15 +1139,23 @@ async fn serve_transports(
                 .filter(|z| z.enabled)
                 .cloned()
                 .map(|z| zulip_bridge::spawn_zulip_bridge(z, server.state().clone()));
-            let result = tokio::try_join!(
-                async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
-                async {
-                    server
-                        .run_ws(serve_options)
-                        .await
-                        .map_err(|e| format!("WebSocket transport error: {}", e))
-                },
-            );
+            let transports = async {
+                tokio::try_join!(
+                    async {
+                        server.run().await.map_err(|e| format!("stdio transport error: {}", e))
+                    },
+                    async {
+                        server
+                            .run_ws(serve_options)
+                            .await
+                            .map_err(|e| format!("WebSocket transport error: {}", e))
+                    },
+                )
+            };
+            let result = tokio::select! {
+                result = transports => result.map(|_| ()),
+                () = stop.cancelled() => Ok(()),
+            };
             forward_stop.cancel();
             #[cfg(feature = "zulip")]
             if let Some(task) = zulip_task {
@@ -1140,7 +1168,10 @@ async fn serve_transports(
         }
         None => {
             tracing::info!("ACP server created, starting stdio transport...");
-            server.run().await.map_err(|e| format!("Server error: {}", e))?;
+            tokio::select! {
+                result = server.run() => result.map_err(|e| format!("Server error: {}", e))?,
+                () = stop.cancelled() => {}
+            }
         }
     }
 

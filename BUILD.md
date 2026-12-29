@@ -273,6 +273,7 @@ files otherwise. An agent that an editor started always uses files: its stderr b
 | Unified log | | everything, long messages cut | |
 | `~/.drift/drift.log` | only what journald did not take | about no session | about no session |
 | `drift.log` in the session directory | only what journald did not take | about that session | about that session |
+| `~/Library/Logs/Drift/drift.log` | | everything | |
 
 ```sh
 # Linux
@@ -280,7 +281,8 @@ journalctl --user -u drift -f
 journalctl --user -u drift -p warning --since today
 journalctl --user DRIFT_SESSION=<session id>
 
-# macOS; Console.app shows the same
+# macOS; Console.app lists the file under Log Reports. Of the unified log it shows only new messages, once streaming is started.
+tail -f ~/Library/Logs/Drift/drift.log
 log stream --predicate 'subsystem == "com.leafai.drift"'
 log show --last 1h --predicate 'subsystem == "com.leafai.drift" AND eventMessage CONTAINS "<session id>"'
 ```

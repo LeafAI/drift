@@ -74,9 +74,24 @@ pub fn init(level: &str, target: Target) -> Result<(), Box<dyn std::error::Error
     });
     let to_file = (!system || !system_log::KEEPS_EVERYTHING)
         .then(|| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ToFile));
-    let subscriber = tracing_subscriber::registry().with(levels(max)).with(to_system).with(to_file);
+    let to_console = if system { console_log() } else { None }
+        .map(|path| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ToConsole(path)));
+    let subscriber = tracing_subscriber::registry()
+        .with(levels(max))
+        .with(to_system)
+        .with(to_file)
+        .with(to_console);
     tracing::subscriber::set_global_default(subscriber)?;
     Ok(())
+}
+
+/// A file that Console.app lists, with all that the service logs: of the unified log it shows only
+/// what comes in while it is streaming.
+fn console_log() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    Some(dirs::home_dir()?.join("Library/Logs/Drift/drift.log"))
 }
 
 /// `max` for everything but the ACP library, which logs whole messages below INFO: a request
@@ -216,6 +231,11 @@ struct ToFile;
 /// Writes each event to the system log.
 struct ToSystem;
 
+/// Everything into one file, each line tagged with the session it is about.
+struct ToConsole(PathBuf);
+
+struct ConsoleWriter<'a>(&'a Path);
+
 struct FileWriter;
 
 struct SystemWriter(Level);
@@ -249,6 +269,28 @@ impl Write for SystemWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl Write for ConsoleWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match SESSION.try_with(|s| s.id.clone()) {
+            Ok(id) => append(self.0, &[b"[", id.as_bytes(), b"] ", buf].concat(), MAX_BYTES)?,
+            Err(_) => append(self.0, buf, MAX_BYTES)?,
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for ToConsole {
+    type Writer = ConsoleWriter<'a>;
+
+    fn make_writer(&'a self) -> ConsoleWriter<'a> {
+        ConsoleWriter(&self.0)
     }
 }
 
@@ -321,6 +363,15 @@ mod tests {
             .unwrap();
         assert_eq!(read(&dir.path().join("a")), "a turn\ntask\nthread\n");
         assert_eq!(read(&dir.path().join("b")), "b turn\ntask\nthread\n");
+    }
+
+    #[tokio::test]
+    async fn the_console_file_has_the_lines_of_every_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = ToConsole(dir.path().join("Drift/drift.log"));
+        to.make_writer().write_all(b"no session\n").unwrap();
+        scope("s1", async { to.make_writer().write_all(b"a turn\n").unwrap() }).await;
+        assert_eq!(read(&to.0), "no session\n[s1] a turn\n");
     }
 
     #[test]

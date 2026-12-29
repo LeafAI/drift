@@ -14,18 +14,24 @@
 //!   so it never interferes with `drift acp`'s stdio JSON-RPC transport.
 
 use crate::config::WebForwardConfig;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const STABLE_UPTIME: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(8);
+/// A machine that slept longer than this has lost its tunnel, whatever ssh still believes.
+const SLEPT: Duration = Duration::from_secs(15);
+/// How long ssh gets to end when asked, and its last words to arrive.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// CLI overrides for outbound SSH reverse port forwarding.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +42,7 @@ pub struct ForwardCliOptions {
     pub ssh_port: Option<u16>,
     pub identity_file: Option<PathBuf>,
     pub agent_socket: Option<PathBuf>,
+    pub proxy: Option<String>,
 }
 
 impl ForwardCliOptions {
@@ -46,6 +53,7 @@ impl ForwardCliOptions {
             || self.ssh_port.is_some()
             || self.identity_file.is_some()
             || self.agent_socket.is_some()
+            || self.proxy.is_some()
     }
 }
 
@@ -60,6 +68,8 @@ pub struct ForwardSpec {
     pub ssh_port: Option<u16>,
     pub identity_file: Option<PathBuf>,
     pub agent_socket: Option<PathBuf>,
+    /// Absent leaves it to the ssh configuration.
+    pub proxy: Option<crate::ssh_proxy::Proxy>,
 }
 
 impl ForwardSpec {
@@ -168,6 +178,14 @@ pub fn resolve_forward_spec(
         return Err("port forwarding agent_socket must not be empty".into());
     }
 
+    let proxy = cli
+        .proxy
+        .as_deref()
+        .or_else(|| cfg.and_then(|c| c.proxy.as_deref()))
+        .map(str::parse)
+        .transpose()
+        .map_err(|e| format!("web.forward.proxy: {e}"))?;
+
     let (local_host, local_port) = local_connect_target(local_addr);
 
     Ok(Some(ForwardSpec {
@@ -179,6 +197,7 @@ pub fn resolve_forward_spec(
         ssh_port,
         identity_file,
         agent_socket,
+        proxy,
     }))
 }
 
@@ -205,7 +224,14 @@ pub fn build_ssh_args(spec: &ForwardSpec) -> Vec<String> {
         "ControlMaster=no".to_string(),
         "-o".to_string(),
         "ControlPath=none".to_string(),
+        // Says when the tunnel is up; those lines are not logged.
+        "-o".to_string(),
+        "LogLevel=DEBUG1".to_string(),
     ];
+    if let Some(ref proxy) = spec.proxy {
+        args.push("-o".to_string());
+        args.push(format!("ProxyCommand={}", proxy.command()));
+    }
     if let Some(port) = spec.ssh_port {
         args.push("-p".to_string());
         args.push(port.to_string());
@@ -221,16 +247,31 @@ pub fn build_ssh_args(spec: &ForwardSpec) -> Vec<String> {
     args
 }
 
-/// Computes the reconnect delay after an `ssh` process exits.
-///
-/// Resets back to [`INITIAL_BACKOFF`] if the tunnel stayed healthy for at least
-/// [`STABLE_UPTIME`].
-pub fn next_backoff(current: Duration, ran_for: Duration) -> Duration {
-    if ran_for >= STABLE_UPTIME {
-        INITIAL_BACKOFF
-    } else {
-        current.saturating_mul(2).min(MAX_BACKOFF)
+/// How long to wait before the next attempt, after one that waited `last`. A tunnel that was up
+/// has not failed: the next one is tried soon.
+pub fn next_backoff(last: Option<Duration>, was_up: bool) -> Duration {
+    match last {
+        Some(last) if !was_up => last.saturating_mul(2).min(MAX_BACKOFF),
+        _ => INITIAL_BACKOFF,
     }
+}
+
+/// Resolves when the machine has been asleep. `Instant` stands still meanwhile, the wall clock
+/// does not.
+async fn slept() {
+    let (mut awake, mut wall) = (Instant::now(), SystemTime::now());
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (now, now_wall) = (Instant::now(), SystemTime::now());
+        if was_asleep(now - awake, now_wall.duration_since(wall).unwrap_or_default()) {
+            return;
+        }
+        (awake, wall) = (now, now_wall);
+    }
+}
+
+fn was_asleep(awake: Duration, wall: Duration) -> bool {
+    wall.saturating_sub(awake) > SLEPT
 }
 
 /// Builds the configured `ssh` command, setting `SSH_AUTH_SOCK` when an
@@ -245,83 +286,132 @@ pub fn build_ssh_command(spec: &ForwardSpec) -> Command {
     if let Some(ref sock) = spec.agent_socket {
         cmd.env("SSH_AUTH_SOCK", sock);
     }
+    if let Some(url) = spec.proxy.as_ref().and_then(|p| p.url()) {
+        // It can hold a password, which arguments would show to everyone.
+        cmd.env(crate::ssh_proxy::URL_VAR, url);
+    }
     cmd
 }
 
-/// Runs the outbound SSH reverse tunnel until `stop` is cancelled, reconnecting
-/// with exponential backoff on disconnect.
+/// Runs the outbound SSH reverse tunnel until `stop` is cancelled, reconnecting when it ends.
 pub async fn run(spec: ForwardSpec, stop: CancellationToken) {
-    let mut backoff = INITIAL_BACKOFF;
+    let tunnel = format!(
+        "{}:{} -> {}:{} via {}",
+        bracket_if_ipv6(&spec.remote_bind),
+        spec.remote_port,
+        bracket_if_ipv6(&spec.local_host),
+        spec.local_port,
+        spec.host,
+    );
+    keep_up(&tunnel, || build_ssh_command(&spec), &stop, slept).await;
+    info!("Stopped SSH reverse port forward to {}", spec.host);
+}
 
+async fn keep_up<S: Future<Output = ()>>(
+    tunnel: &str,
+    ssh: impl Fn() -> Command,
+    stop: &CancellationToken,
+    slept: impl Fn() -> S,
+) {
+    let mut last = None;
     loop {
+        info!("Starting SSH reverse port forward: {tunnel}");
+        let end = attempt(ssh(), stop, slept()).await;
         if stop.is_cancelled() {
             return;
         }
-
-        info!(
-            "Starting SSH reverse port forward: {}:{} -> {}:{} via {}",
-            bracket_if_ipv6(&spec.remote_bind),
-            spec.remote_port,
-            bracket_if_ipv6(&spec.local_host),
-            spec.local_port,
-            spec.host,
-        );
-
-        let started = Instant::now();
-        let mut child = match build_ssh_command(&spec).spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                warn!("Failed to spawn ssh for port forward: {e}");
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = next_backoff(backoff, started.elapsed());
-                continue;
-            }
+        let wait = match end.why {
+            Why::Slept => Duration::ZERO,
+            _ => next_backoff(last, end.was_up),
         };
-
-        let stderr_task = child.stderr.take().map(|stderr| {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        warn!("ssh forward: {trimmed}");
-                    }
-                }
-            })
-        });
-
-        let wait_result = tokio::select! {
-            _ = stop.cancelled() => {
-                let _ = child.kill().await;
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                info!("Stopped SSH reverse port forward to {}", spec.host);
-                return;
-            }
-            status = child.wait() => status,
-        };
-
-        if let Some(task) = stderr_task {
-            let _ = task.await;
-        }
-
-        let ran_for = started.elapsed();
-        match wait_result {
-            Ok(status) => {
-                warn!("SSH reverse port forward exited ({status}); reconnecting in {backoff:?}")
-            }
-            Err(e) => warn!("Error waiting on ssh port forward: {e}; reconnecting in {backoff:?}"),
-        }
-
+        last = (!wait.is_zero()).then_some(wait);
+        warn!("SSH reverse port forward ended ({}); reconnecting in {wait:?}", end.why);
         tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(backoff) => {}
+            () = stop.cancelled() => return,
+            () = slept() => last = None,
+            () = tokio::time::sleep(wait) => {}
         }
-        backoff = next_backoff(backoff, ran_for);
+    }
+}
+
+struct End {
+    was_up: bool,
+    why: Why,
+}
+
+enum Why {
+    Exited(std::process::ExitStatus),
+    Failed(std::io::Error),
+    Slept,
+    Stopped,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exited(status) => write!(f, "{status}"),
+            Self::Failed(e) => write!(f, "ssh: {e}"),
+            Self::Slept => write!(f, "this machine was asleep"),
+            Self::Stopped => write!(f, "stopped"),
+        }
+    }
+}
+
+/// One ssh, from its start to its end.
+async fn attempt(
+    mut ssh: Command,
+    stop: &CancellationToken,
+    slept: impl Future<Output = ()>,
+) -> End {
+    let mut child = match ssh.spawn() {
+        Ok(child) => child,
+        Err(e) => return End { was_up: false, why: Why::Failed(e) },
+    };
+    let up = Arc::new(AtomicBool::new(false));
+    let words = child.stderr.take().map(|stderr| tokio::spawn(read_words(stderr, up.clone())));
+    let why = tokio::select! {
+        () = stop.cancelled() => Why::Stopped,
+        () = slept => Why::Slept,
+        status = child.wait() => status.map_or_else(Why::Failed, Why::Exited),
+    };
+    if matches!(why, Why::Stopped | Why::Slept) {
+        end(&mut child).await;
+    }
+    if let Some(mut words) = words {
+        // A helper of ssh, such as its proxy command, can hold the pipe open after it.
+        if tokio::time::timeout(GRACE, &mut words).await.is_err() {
+            words.abort();
+        }
+    }
+    End { was_up: up.load(Ordering::Relaxed), why }
+}
+
+/// Asks ssh to end, so that it ends its proxy command too, and insists after a moment.
+async fn end(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: a plain system call. The child has not been waited for, so the id is its own.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        if tokio::time::timeout(GRACE, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// Logs what ssh says, but for its debug lines, and notes when the tunnel is up.
+async fn read_words(stderr: tokio::process::ChildStderr, up: Arc<AtomicBool>) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.starts_with("debug") {
+            if line.contains("remote forward success") {
+                up.store(true, Ordering::Relaxed);
+                info!("SSH reverse port forward is up");
+            }
+        } else if !line.is_empty() {
+            warn!("ssh forward: {line}");
+        }
     }
 }
 
@@ -386,6 +476,7 @@ mod tests {
             ssh_port: Some(2222),
             identity_file: Some(PathBuf::from("/tmp/cfg_key")),
             agent_socket: Some(PathBuf::from("/tmp/cfg_agent.sock")),
+            proxy: Some("socks5://cfg:1".into()),
         };
         let cli = ForwardCliOptions {
             host: Some("cli@relay".into()),
@@ -394,6 +485,7 @@ mod tests {
             ssh_port: None,
             identity_file: None,
             agent_socket: Some(PathBuf::from("/tmp/cli_agent.sock")),
+            proxy: Some("none".into()),
         };
         let spec =
             resolve_forward_spec(sa("0.0.0.0:8700"), &cli, Some(&cfg), true).unwrap().unwrap();
@@ -405,6 +497,7 @@ mod tests {
         assert_eq!(spec.ssh_port, Some(2222));
         assert_eq!(spec.identity_file, Some(PathBuf::from("/tmp/cfg_key")));
         assert_eq!(spec.agent_socket, Some(PathBuf::from("/tmp/cli_agent.sock")));
+        assert_eq!(spec.proxy, Some(crate::ssh_proxy::Proxy::None));
         assert_eq!(spec.reverse_arg(), "[::1]:19000:127.0.0.1:8700");
     }
 
@@ -431,6 +524,7 @@ mod tests {
             ssh_port: None,
             identity_file: None,
             agent_socket: Some(PathBuf::from("/run/user/1000/ssh-agent.sock")),
+            proxy: None,
         };
         let cmd = build_ssh_command(&spec);
         let auth_sock = cmd
@@ -453,6 +547,7 @@ mod tests {
             ssh_port: Some(2222),
             identity_file: Some(PathBuf::from("/home/alice/.ssh/relay")),
             agent_socket: None,
+            proxy: None,
         };
         let args = build_ssh_args(&spec);
         assert!(args.contains(&"BatchMode=yes".to_string()));
@@ -472,18 +567,93 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_resets_after_stable_uptime() {
-        assert_eq!(
-            next_backoff(Duration::from_secs(2), Duration::from_secs(5)),
-            Duration::from_secs(4)
-        );
-        assert_eq!(
-            next_backoff(Duration::from_secs(40), Duration::from_secs(5)),
-            Duration::from_secs(60)
-        );
-        assert_eq!(
-            next_backoff(Duration::from_secs(32), Duration::from_secs(60)),
-            Duration::from_secs(2)
-        );
+    fn a_proxy_of_its_own_comes_before_the_one_in_the_ssh_configuration() {
+        let cfg = WebForwardConfig {
+            enabled: true,
+            host: Some("relay".into()),
+            remote_port: Some(1),
+            proxy: Some("socks5://u:secret@127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        let resolve = |cli: &ForwardCliOptions| {
+            resolve_forward_spec(sa("127.0.0.1:8765"), cli, Some(&cfg), true)
+        };
+        let spec = resolve(&ForwardCliOptions::default()).unwrap().unwrap();
+        let args = build_ssh_args(&spec).join(" ");
+        assert!(args.contains("ProxyCommand=") && !args.contains("secret"), "{args}");
+        let none = ForwardCliOptions { proxy: Some("none".into()), ..Default::default() };
+        let args = build_ssh_args(&resolve(&none).unwrap().unwrap()).join(" ");
+        assert!(args.contains("ProxyCommand=none"), "{args}");
+        let bad = ForwardCliOptions { proxy: Some("ftp://x".into()), ..Default::default() };
+        assert!(resolve(&bad).unwrap_err().contains("proxy"));
+    }
+
+    #[test]
+    fn waits_grow_to_eight_seconds_and_start_again_once_the_tunnel_was_up() {
+        let mut waits = Vec::new();
+        for was_up in [false, false, false, false, true, false] {
+            waits.push(next_backoff(waits.last().copied(), was_up));
+        }
+        assert_eq!(waits.iter().map(Duration::as_secs).collect::<Vec<_>>(), [2, 4, 8, 8, 2, 4]);
+    }
+
+    #[test]
+    fn sleep_is_time_that_only_the_wall_clock_saw() {
+        let s = Duration::from_secs;
+        assert!(was_asleep(s(1), s(60)));
+        assert!(!was_asleep(s(1), s(2)));
+        assert!(!was_asleep(s(30), s(1)), "the wall clock was set back");
+    }
+
+    #[cfg(unix)]
+    fn script(text: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", text]).stdin(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_attempt_ends_with_its_ssh_even_if_a_helper_goes_on() {
+        let stop = CancellationToken::new();
+        let began = Instant::now();
+        let ssh =
+            script("echo 'debug1: remote forward success for: listen 1' >&2; sleep 30 & exit 255");
+        let end = attempt(ssh, &stop, std::future::pending()).await;
+        assert!(end.was_up && matches!(end.why, Why::Exited(_)));
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        let refused = script("echo 'debug1: Connecting' >&2; echo refused >&2; exit 255");
+        assert!(!attempt(refused, &stop, std::future::pending()).await.was_up);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_is_replaced_at_once_after_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("starts");
+        let text = format!("echo start >> {}; exec sleep 60", log.display());
+        let naps = std::sync::atomic::AtomicUsize::new(0);
+        let stop = CancellationToken::new();
+        let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let slept = || {
+            let first = naps.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if !first {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let watch = async {
+            let began = Instant::now();
+            while starts() < 2 && began.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            stop.cancel();
+            began.elapsed()
+        };
+        let ((), took) = tokio::join!(keep_up("t", || script(&text), &stop, slept), watch);
+        assert_eq!(starts(), 2);
+        assert!(took < Duration::from_secs(2), "it waited: {took:?}");
     }
 }
