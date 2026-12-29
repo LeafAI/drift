@@ -2028,12 +2028,14 @@ async fn attach_takes_the_listen_secret_from_the_environment() {
     let _daemon = daemon.spawn().unwrap();
     wait_for_port(&addr).await;
 
-    let refused = spawn_attach(home.path(), &addr, &[]);
+    // Another home than the daemon's: its socket, which wants no secret, is not found there.
+    let own = tempfile::tempdir().unwrap();
+    let refused = spawn_attach(own.path(), &addr, &[]);
     assert!(!exit_of(refused).await.success());
-    let log = std::fs::read_to_string(home.path().join("attach-stderr.log")).unwrap();
+    let log = std::fs::read_to_string(own.path().join("attach-stderr.log")).unwrap();
     assert!(log.contains("DRIFT_ATTACH_SECRET") && !log.contains("cr&t"), "{log}");
 
-    let mut bridge = spawn_attach(home.path(), &addr, &[("DRIFT_ATTACH_SECRET", "s3 cr&t")]);
+    let mut bridge = spawn_attach(own.path(), &addr, &[("DRIFT_ATTACH_SECRET", "s3 cr&t")]);
     let mut stdin = bridge.stdin.take().unwrap();
     let mut reader = BufReader::new(bridge.stdout.take().unwrap());
     send_stdio(
