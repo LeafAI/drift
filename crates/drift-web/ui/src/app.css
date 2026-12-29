@@ -207,6 +207,16 @@ button { cursor: pointer; }
 .md code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; font: 0.88em ui-monospace, SFMono-Regular, Menlo, monospace; }
 .md pre { background: var(--code-bg); border: 1px solid var(--line); padding: 12px 14px; border-radius: 10px; overflow: auto; margin: 0 0 12px; }
 .md pre code { background: none; padding: 0; }
+.code-block { position: relative; }
+.code-actions { position: absolute; top: 4px; right: 4px; display: flex; gap: 2px; padding: 1px; border-radius: 7px; background: var(--code-bg); opacity: 0.45; transition: opacity 0.15s; }
+.code-block:hover .code-actions, .code-block:focus-within .code-actions { opacity: 1; }
+/* A message or code block drawn as a picture: everything is shown, nothing scrolls. */
+.capture { box-sizing: border-box; width: 760px; padding: 20px 24px; background: var(--bg); color: var(--text); }
+.capture-label { margin: 0 0 10px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.capture pre, .capture .md pre, .capture .thought pre { white-space: pre-wrap; overflow: visible; max-height: none; overflow-wrap: anywhere; }
+.capture .table-wrap { overflow: visible; }
+.capture .bubble { max-width: 100%; }
+.capture .md > :last-child { margin-bottom: 0; }
 .md blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line-strong); color: var(--muted); }
 .md a { color: var(--accent); text-underline-offset: 2px; }
 .md .table-wrap { overflow: auto; margin: 0 0 10px; }

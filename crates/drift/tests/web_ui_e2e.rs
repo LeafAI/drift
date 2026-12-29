@@ -1501,3 +1501,59 @@ browser_test!(a_lost_connection_goes_on_from_the_break_without_moving_the_reader
     .await
     .unwrap();
 });
+
+// The picture is the rendered message, drawn under the page's own content security policy.
+browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
+    let reply = "## Result\\n\\nIt is **done**, see `main.rs`.\\n\\n| name | value |\\n| --- | --- |\\n| a | 1 |\\n\\n```rust\\nfn main() { println!(\\\"a fairly long line that would scroll sideways in the page if the block were narrow enough {}\\\", 1); }\\n```\\n\\n- one\\n- two";
+    let reply = reply.replace("\\n", "\n").replace("\\\"", "\"");
+    let r = rig(&reply, &[]).await;
+    let url = format!("http://{}/app", r.addr);
+    let folder = r._home.path().canonicalize().unwrap().display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        js(&tab, "localStorage.setItem('drift.theme', 'dark')");
+        // A tab of its own: a reload could be clicked in before it had happened.
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the app to mount", "!!document.querySelector('button.new')");
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        // It asks for the folder.
+        tab.wait_for_element(".project-folder-form input[type=text]").unwrap().click().unwrap();
+        tab.type_str(&folder).unwrap();
+        wait_for(&tab, "the folder to be accepted", "!!document.querySelector('.project-folder-form button.primary:not([disabled])')");
+        tab.wait_for_element(".project-folder-form button.primary").unwrap().click().unwrap();
+        wait_for(&tab, "a new session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "show me");
+        wait_for(&tab, "the code block", "!!document.querySelector('.md .code-block .code-actions')");
+        js(
+            &tab,
+            "navigator.clipboard.write = async (items) => { const b = await items[0].getType('image/png'); \
+             window.__png = await new Promise((done) => { const f = new FileReader(); f.onload = () => done(f.result); f.readAsDataURL(b); }); }",
+        );
+        for (name, buttons) in [("message", ".msg.assistant .msg-actions"), ("code", ".code-actions")] {
+            js(&tab, "window.__png = ''");
+            js(&tab, &format!("document.querySelector('{buttons} [aria-label=\"Copy as PNG\"]').click()"));
+            wait_for(&tab, "the picture", "window.__png");
+            let data = js(&tab, "window.__png").as_str().unwrap().to_string();
+            // The corner is the dark page's background: the style rules and the theme were applied.
+            js(
+                &tab,
+                "window.__corner = ''; const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); const p = x.getImageData(2, 2, 1, 1).data; window.__corner = [i.width, p[0] + p[1] + p[2], p[3]].join(); }; i.src = window.__png",
+            );
+            wait_for(&tab, "the corner pixel", "window.__corner");
+            let corner = js(&tab, "window.__corner").as_str().unwrap().to_string();
+            let parts: Vec<u32> = corner.split(',').map(|p| p.parse().unwrap()).collect();
+            assert!(parts[0] >= 760 && parts[1] < 200 && parts[2] == 255, "{name}: {corner}");
+            if let Some(dir) = std::env::var_os("DRIFT_TEST_SHOTS") {
+                use base64::Engine;
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(data.split_once(',').unwrap().1)
+                    .unwrap();
+                std::fs::write(PathBuf::from(dir).join(format!("{name}.png")), png).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+});
