@@ -501,6 +501,28 @@ impl WebConfig {
         users || oauth
     }
 
+    /// The web user that the programs of this machine's user act for: the first of
+    /// `web.auth.host_owners`, or else the only user there is.
+    pub fn local_owner(&self) -> Option<String> {
+        let auth = self.auth.as_ref()?;
+        let name = |v: &serde_yaml::Value| {
+            v.as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+        };
+        let owners = auth.get("host_owners").and_then(serde_yaml::Value::as_sequence);
+        if let Some(first) = owners.and_then(|list| list.iter().find_map(name)) {
+            return Some(first);
+        }
+        let mapping = |v: Option<&serde_yaml::Value>| {
+            v.and_then(serde_yaml::Value::as_mapping).cloned().unwrap_or_default()
+        };
+        let mut users: std::collections::BTreeSet<String> =
+            mapping(auth.get("users")).keys().filter_map(name).collect();
+        for (_, provider) in mapping(auth.get("oauth")) {
+            users.extend(mapping(provider.get("users")).values().filter_map(name));
+        }
+        users.pop_first().filter(|_| users.is_empty())
+    }
+
     /// True when the caller is allowed to view host-global resources such as
     /// `~/.drift/mcp.yaml`, `~/.claude/skills/`, `~/.agents/skills/`, and host
     /// peers. Unauthenticated local callers (`None`) are always host owners;
@@ -1595,6 +1617,16 @@ mod tests {
             serde_yaml::from_str("web:\n  auth:\n    users:\n      alice: \"$argon2id$x\"\n")
                 .unwrap();
         assert!(cfg.web.auth_users_configured());
+    }
+
+    #[test]
+    fn local_programs_act_for_the_host_owner_or_the_only_user() {
+        let owner = |yaml: &str| serde_yaml::from_str::<WebConfig>(yaml).unwrap().local_owner();
+        assert_eq!(owner("{}"), None);
+        assert_eq!(owner("auth: {users: {a: x, b: y}, host_owners: [b, a]}").as_deref(), Some("b"));
+        assert_eq!(owner("auth: {users: {a: x}}").as_deref(), Some("a"));
+        assert_eq!(owner("auth: {oauth: {github: {users: {'7': rick}}}}").as_deref(), Some("rick"));
+        assert_eq!(owner("auth: {users: {a: x}, oauth: {github: {users: {'7': b}}}}"), None);
     }
 
     #[test]

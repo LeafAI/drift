@@ -113,7 +113,7 @@ async fn rig() -> Rig {
         format!(
             "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    \
              model: m\n    api_key: k\n    base_url: {}\npermissions:\n  mode: ask\n  allow: []\n  \
-             deny: []\nweb:\n  auth:\n    users:\n      alice: \"{alice}\"\n      mallory: \"{mallory}\"\n",
+             deny: []\nweb:\n  auth:\n    users:\n      alice: \"{alice}\"\n      mallory: \"{mallory}\"\n    host_owners: [alice]\n",
             mock.uri()
         ),
     )
@@ -474,4 +474,87 @@ async fn logout_revokes_web_work_even_after_the_initiating_socket_closed() {
     let row = list.as_array().unwrap().iter().find(|s| s["sessionId"] == session).unwrap();
     assert_eq!(row["_meta"]["running"], false);
     assert_eq!(fetch_hits(&r.mock).await, 0);
+}
+
+/// `drift acp --attach` needs no login on the daemon's own machine, and its session is the web
+/// user's: seen, watched and used in the browser, by that user only.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_attached_session_needs_no_login_and_is_shared_with_its_web_user() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let r = rig().await;
+    let port = r.addr.rsplit(':').next().unwrap();
+    let run = r._home.path().join(".drift/run");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&run), mode(&run.join(format!("acp-{port}.sock")))), (0o700, 0o600));
+
+    let attach = |home: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_drift"))
+            .args(["--stream", "--attach", &r.addr, "--attach-env", "MULTICA_*", "acp"])
+            .env("HOME", home)
+            .env("MULTICA_TOKEN", "t")
+            .env_remove("DRIFT_ATTACH_SECRET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    // The port still wants a login.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut refused = attach(elsewhere.path());
+    assert!(!timeout(READ_TIMEOUT, refused.wait()).await.unwrap().unwrap().success());
+
+    let mut relay = attach(r._home.path());
+    let mut stdin = relay.stdin.take().unwrap();
+    let mut lines = BufReader::new(relay.stdout.take().unwrap()).lines();
+    for (id, method, params) in [
+        (1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}})),
+        (2, "session/new", json!({"cwd": r.cwd, "mcpServers": []})),
+    ] {
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        stdin.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
+    let next = async |lines: &mut tokio::io::Lines<_>| -> Value {
+        let line = timeout(READ_TIMEOUT, lines.next_line()).await.expect("no line").unwrap();
+        serde_json::from_str(&line.expect("the relay ended")).unwrap()
+    };
+    let session = loop {
+        let v = next(&mut lines).await;
+        assert!(v.get("error").is_none(), "{v}");
+        if v["id"] == json!(2) {
+            break v["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    for (user, password, theirs) in [("alice", "alice-pw", true), ("mallory", "mallory-pw", false)]
+    {
+        let mut web = connect(&r.addr, &login(&r.addr, user, password).await).await;
+        initialize(&mut web).await;
+        let ask = |id: i64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        send(&mut web, ask(50, "session/list", json!({}))).await;
+        let listed = read_until(&mut web, |v| (v["id"] == json!(50)).then(|| v.clone())).await;
+        assert_eq!(listed["result"].to_string().contains(&session), theirs, "{user}: {listed}");
+        let open = json!({"sessionId": session, "cwd": r.cwd, "mcpServers": []});
+        send(&mut web, ask(51, "session/load", open)).await;
+        let loaded = read_until(&mut web, |v| (v["id"] == json!(51)).then(|| v.clone())).await;
+        assert_eq!(loaded.get("error").is_none(), theirs, "{user}: {loaded}");
+        if theirs {
+            // What is said in the browser is seen by the attached client.
+            send(&mut web, ask(52, "session/prompt", json!({
+                "sessionId": session, "prompt": [{"type": "text", "text": "from the browser"}]
+            }))).await;
+            loop {
+                let v = next(&mut lines).await;
+                if v["method"] == "session/update"
+                    && v["params"]["sessionId"] == json!(session)
+                    && v["params"]["update"]["sessionUpdate"] != "available_commands_update"
+                {
+                    break;
+                }
+            }
+        }
+    }
 }

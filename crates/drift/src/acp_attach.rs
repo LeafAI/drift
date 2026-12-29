@@ -78,6 +78,18 @@ pub(crate) async fn run(
     session: Option<String>,
     env: BTreeMap<String, String>,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(socket) = local_socket(target).await {
+        let request = "ws://localhost/acp".into_client_request().map_err(|e| e.to_string())?;
+        let ws = tokio::time::timeout(CONNECT, tokio_tungstenite::client_async(request, socket))
+            .await
+            .map_err(|_| "the drift daemon did not answer on its socket".to_string())?
+            .map_err(|e| format!("the drift daemon refused the connection: {e}"))?;
+        tracing::info!("attached to the daemon on its socket");
+        let (sink, stream) = ws.0.split();
+        let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        return relay(&Resume::new(session), &env, stdin, tokio::io::stdout(), sink, stream).await;
+    }
     let secret = std::env::var(SECRET_VAR).ok().filter(|s| !s.is_empty());
     let uri = endpoint(target, secret.as_deref())?;
     let ws = tokio::time::timeout(CONNECT, connect(&uri))
@@ -87,6 +99,16 @@ pub(crate) async fn run(
     let (sink, stream) = ws.split();
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     relay(&Resume::new(session), &env, stdin, tokio::io::stdout(), sink, stream).await
+}
+
+/// The socket of the daemon at `target`, when that is a port of this machine. A daemon that has
+/// none, such as one of another user, is reached over TCP.
+#[cfg(unix)]
+async fn local_socket(target: &str) -> Option<tokio::net::UnixStream> {
+    let url = url::Url::parse(&format!("ws://{target}")).ok().filter(is_loopback)?;
+    let path = crate::local_socket::path(url.port()?)?;
+    let socket = tokio::net::UnixStream::connect(path).await.ok()?;
+    crate::local_socket::is_ours(&socket).then_some(socket)
 }
 
 /// The WebSocket address of `target`: `host:port`, or a `ws://` or `wss://` URL.
@@ -154,7 +176,7 @@ async fn connect(
     client_async_tls(request, socket).await.map(|(ws, _)| ws).map_err(|e| match e {
         WsError::Http(response) if response.status().as_u16() == 401 => format!(
             "the daemon at {at} refused the connection: set {SECRET_VAR} to its --listen-secret \
-             (a daemon that wants a login cannot be attached to)"
+             (a daemon that wants a login can be attached to only by its own user, on its machine)"
         ),
         other => failed(other.to_string()),
     })

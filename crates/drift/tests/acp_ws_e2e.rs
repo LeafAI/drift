@@ -2324,6 +2324,7 @@ async fn a_session_ends_with_the_attached_client_that_launched_it() {
 
     for (case, kind, watched, joined) in [
         ("alone", "background", false, false),
+        ("overlap", "background", false, false),
         ("watched", "background", true, false),
         ("turn", "turn", true, false),
         ("delegate", "delegate", true, false),
@@ -2361,9 +2362,12 @@ async fn a_session_ends_with_the_attached_client_that_launched_it() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(started.exists(), "{case}: the command never ran");
-        relay.kill().await.unwrap();
-
-        // The next one may come at once, before the work has stopped.
+        // The next one may come at once, before the work has stopped, or even before the daemon
+        // has seen that the first is gone.
+        let overlap = case == "overlap";
+        if !overlap {
+            relay.kill().await.unwrap();
+        }
         let mut next = spawn_attach(home.path(), &addr, &[]);
         let mut stdin = next.stdin.take().unwrap();
         let mut reader = BufReader::new(next.stdout.take().unwrap());
@@ -2374,6 +2378,9 @@ async fn a_session_ends_with_the_attached_client_that_launched_it() {
             send_stdio(&mut stdin, id, method, params).await;
             let done: Value = read_until_stdio(&mut reader, reply(id)).await;
             assert!(done["error"].is_null(), "{case} {method}: {done}");
+            if overlap && id == 1 {
+                relay.kill().await.unwrap();
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         assert_eq!(mark.with_extension("finished").exists(), joined, "{case}");

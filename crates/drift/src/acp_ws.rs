@@ -140,6 +140,9 @@ pub(crate) struct ServeOptions {
     /// Shares the same line format and `0600` permissions as
     /// `drift-web-auth`'s `~/.drift/audit.log`.
     pub audit_log: Option<std::path::PathBuf>,
+    /// Also serve programs of this user, without a login, on a Unix socket.
+    #[cfg(unix)]
+    pub local: Option<crate::local_socket::LocalSocket>,
 }
 
 /// Appends one abnormal-access record in the same JSONL schema used by
@@ -212,6 +215,20 @@ async fn serve_bound(
     }
 
     let options = Arc::new(options);
+    #[cfg(unix)]
+    let _local = options.local.clone().and_then(|local| match crate::local_socket::bind(&local) {
+        Ok(listener) => {
+            info!("ACP also served to this user on {}", local.path.display());
+            let task = serve_local(listener, local.owner, Arc::clone(&options), link.clone());
+            let running = CancellationToken::new();
+            tokio::spawn(running.clone().run_until_cancelled_owned(task));
+            Some(running.drop_guard())
+        }
+        Err(e) => {
+            error!("`drift acp --attach` will not work: {}: {e}", local.path.display());
+            None
+        }
+    });
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -248,6 +265,50 @@ async fn serve_bound(
             }
         }
     }
+}
+
+/// Accepts the programs of this user. There is nothing but ACP here: no login, pages or proxies.
+#[cfg(unix)]
+async fn serve_local(
+    listener: tokio::net::UnixListener,
+    owner: Option<String>,
+    options: Arc<ServeOptions>,
+    link: Arc<dyn AgentLink>,
+) {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok((stream, _)) if crate::local_socket::is_ours(&stream) => stream,
+            Ok(_) => {
+                warn!("Refused another user's program on the local socket");
+                continue;
+            }
+            Err(e) => {
+                error!("Failed to accept a local connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (options, link, owner) = (Arc::clone(&options), Arc::clone(&link), owner.clone());
+        tokio::spawn(async move {
+            let served = async {
+                let head = read_request_head(&mut stream).await?;
+                let admitted = Admitted { session: None, owner, local: true };
+                run_connection(head, stream, peer, admitted, options.keepalive, link.as_ref()).await
+            };
+            if let Err(e) = served.await {
+                warn!("Local connection ended with error: {e}");
+            }
+        });
+    }
+}
+
+/// Whom a connection was admitted for.
+struct Admitted {
+    session: Option<Arc<dyn LiveSession>>,
+    owner: Option<String>,
+    /// A program on this machine that needed no login: it may give a session variables.
+    local: bool,
 }
 
 /// Handles one TCP connection: routes `/status` to a plain HTTP response,
@@ -443,6 +504,25 @@ where
         None
     };
 
+    let owner = session.as_ref().map(|s| s.owner().to_string());
+    let local = owner.is_none() && crate::ws_access::is_loopback(&SocketAddr::new(client.ip, 0));
+    let admitted = Admitted { session, owner, local };
+    run_connection(head, stream, peer, admitted, keepalive, link).await
+}
+
+/// Upgrades an admitted connection to WebSocket and runs a full ACP connection over it.
+async fn run_connection<S>(
+    head: Vec<u8>,
+    stream: S,
+    peer: SocketAddr,
+    admitted: Admitted,
+    keepalive: KeepaliveConfig,
+    link: &dyn AgentLink,
+) -> AcpServerResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Admitted { session, owner, local } = admitted;
     // Replay the consumed request head so tungstenite can perform the
     // WebSocket handshake as if it had read the request itself.
     let rewound = Rewind::new(head, stream);
@@ -558,7 +638,6 @@ where
     // Hand the connection to the agent link, saying whom it belongs to (the
     // authenticated user, when a gate admitted it) so everything behind the
     // link can tell one user's connections from another's.
-    let owner = session.as_ref().map(|s| s.owner().to_string());
     match owner.as_deref() {
         Some(owner) => info!("WebSocket connection from {peer} belongs to user {owner:?}"),
         None => info!("WebSocket connection from {peer} has no authenticated owner"),
@@ -635,7 +714,7 @@ where
     .boxed()
     .shared();
     agent.bind_lifetime(session_ended.clone());
-    if owner.is_none() && crate::ws_access::is_loopback(&SocketAddr::new(client.ip, 0)) {
+    if local {
         agent.mark_local();
     }
 
@@ -1332,6 +1411,8 @@ mod tests {
             gate,
             web: None,
             audit_log: None,
+            #[cfg(unix)]
+            local: None,
         };
         tokio::spawn(async move {
             serve_bound(listener, options, link).await.expect("test listener failed");
@@ -1357,6 +1438,8 @@ mod tests {
             gate,
             web: None,
             audit_log: None,
+            #[cfg(unix)]
+            local: None,
         };
         tokio::spawn(async move {
             serve_bound(listener, options, link).await.expect("test listener failed");
