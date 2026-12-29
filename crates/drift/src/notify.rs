@@ -24,6 +24,7 @@ pub struct NotifyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
     /// The daemon waits for `drift vault unlock`.
+    #[cfg_attr(not(all(feature = "vault", unix)), allow(dead_code))]
     Locked,
     /// The service ended, and not because someone stopped it.
     Stopped,
