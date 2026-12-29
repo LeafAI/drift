@@ -101,9 +101,10 @@ impl Notifier {
                     return Err(format!("{status}: {}", said.join().unwrap_or_default()));
                 }
                 None if Instant::now() >= deadline => {
-                    if !drift_tools::process_group::kill_process_group(child.id()) {
-                        let _ = child.kill();
-                    }
+                    // On Unix with all that it started.
+                    #[cfg(unix)]
+                    drift_tools::process_group::kill_process_group(child.id());
+                    let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("no end after {}s", limit.as_secs()));
                 }
