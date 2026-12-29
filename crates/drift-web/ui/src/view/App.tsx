@@ -608,7 +608,7 @@ export function App({ controller }: { controller: Controller }) {
             </header>
             {effectiveLayout === "1x1" ? (
               <>
-                <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} onLoadOlder={() => void controller.loadOlder(session.id)} />
+                <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} onLoadOlder={() => void controller.loadOlder(session.id)} onReadFile={(path) => controller.readFile(session.id, path)} />
                 <Composer
                   key={`composer-${session.id}`}
                   disabled={!connected || session.replaying}
@@ -656,6 +656,7 @@ export function App({ controller }: { controller: Controller }) {
                       onPromote={(rid) => void controller.promotePrompt(id, rid)}
                       onRemoveQueued={(rid) => void controller.removeQueuedPrompt(id, rid)}
                       onLoadOlder={() => void controller.loadOlder(id)}
+                      onReadFile={(path) => controller.readFile(id, path)}
                       onThinkingChange={(level) => void controller.setThinkingLevel(id, level)}
                       onSend={(text, attachments) => void controller.send(id, text, false, attachments)}
                     />
@@ -854,6 +855,7 @@ function SessionPane({
   onPromote,
   onRemoveQueued,
   onLoadOlder,
+  onReadFile,
   onThinkingChange,
   onSend,
 }: {
@@ -869,6 +871,7 @@ function SessionPane({
   onPromote(requestId: string): void;
   onRemoveQueued(requestId: string): void;
   onLoadOlder(): void;
+  onReadFile(path: string): Promise<import("../acp/client").ReadFileResult>;
   onThinkingChange(level: string): void;
   onSend(text: string, attachments?: readonly import("../lib/attachments").Attachment[]): void;
 }) {
@@ -908,6 +911,7 @@ function SessionPane({
         onPromote={onPromote}
         onRemoveQueued={onRemoveQueued}
         onLoadOlder={onLoadOlder}
+        onReadFile={onReadFile}
       />
       <Composer
         disabled={!connected || session.replaying}

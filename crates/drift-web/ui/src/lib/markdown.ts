@@ -14,8 +14,10 @@
  * - A link keeps its target only for `http:`, `https:` and `mailto:`; every
  *   other scheme (`javascript:`, `data:`, `vbscript:`, `file:`, anything
  *   obfuscated) is dropped and the link degrades to plain text.
- * - Images are not loaded at all (a remote image is a tracking beacon and a
- *   way to leak the page URL); they render as a text placeholder with a link.
+ * - A remote image is not loaded (it is a tracking beacon and a way to leak what
+ *   the model has read, in its address); it becomes a link. Only a picture that is
+ *   in the message itself, or a file that the server reads from the project, is
+ *   shown.
  * - Depth and size are capped so a pathological message cannot hang the page.
  *
  * The strict CSP is the second, independent defence; neither relies on the other.
@@ -30,7 +32,11 @@ export type Inline =
   | { readonly t: "del"; readonly children: readonly Inline[] }
   | { readonly t: "code"; readonly text: string }
   | { readonly t: "br" }
+  | { readonly t: "image"; readonly alt: string; readonly src: ImageSource }
   | { readonly t: "link"; readonly href: string; readonly children: readonly Inline[] };
+
+/** A `data:` address that is safe to show, or the path of a file for the server to read. */
+export type ImageSource = { readonly data: string } | { readonly file: string };
 
 export type Block =
   | { readonly t: "p"; readonly children: readonly Inline[] }
@@ -38,7 +44,7 @@ export type Block =
   | { readonly t: "code"; readonly lang: string; readonly text: string }
   | { readonly t: "quote"; readonly children: readonly Block[] }
   | { readonly t: "list"; readonly ordered: boolean; readonly start: number; readonly items: readonly (readonly Block[])[] }
-  | { readonly t: "table"; readonly head: readonly (readonly Inline[])[]; readonly rows: readonly (readonly (readonly Inline[])[])[] }
+  | { readonly t: "table"; readonly head: readonly (readonly Inline[])[]; readonly rows: readonly (readonly (readonly Inline[])[])[]; readonly source: string }
   | { readonly t: "hr" };
 
 /** Messages longer than this are cut (the rest is shown as one plain note). */
@@ -72,6 +78,26 @@ export function safeHref(href: string): string | null {
   // Credentials in a URL are a phishing tool ("https://bank.com@evil.example").
   if (url.username || url.password) return null;
   return url.href;
+}
+
+/** Pictures beyond this many in one message stay text: each is a file to read. */
+export const MAX_IMAGES = 20;
+let imagesLeft = 0;
+
+/** Where a picture comes from, or `null` if it is not one to show. */
+export function imageSource(href: string): ImageSource | null {
+  // No SVG here: in a message it could only be there to be looked at by a person who trusts it.
+  if (/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(href)) return { data: href };
+  // Any scheme, a Windows drive among them, and `//host`.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href) || /^[\\/]{2}/.test(href)) return null;
+  let file: string;
+  try {
+    file = decodeURIComponent(href);
+  } catch {
+    return null;
+  }
+  if (/[\x00-\x1f]/.test(file)) return null;
+  return /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i.test(file) ? { file } : null;
 }
 
 function text(t: string): Inline {
@@ -117,7 +143,16 @@ function inline(tokens: readonly Token[] | undefined, depth: number): Inline[] {
       }
       case "image": {
         const img = tok as Tokens.Image;
-        out.push(text(`[image: ${decodeEntities(img.text) || "no description"}]`));
+        const alt = decodeEntities(img.text);
+        const src = imageSource(img.href);
+        const said = text(`[image: ${alt || "no description"}]`);
+        const href = src ? null : safeHref(img.href);
+        if (src && imagesLeft > 0) {
+          imagesLeft--;
+          out.push({ t: "image", alt, src });
+        } else {
+          out.push(href ? { t: "link", href, children: [said] } : said);
+        }
         break;
       }
       case "html":
@@ -149,6 +184,8 @@ export function plain(node: Inline): string {
       return node.text;
     case "br":
       return "\n";
+    case "image":
+      return node.alt;
     default:
       return node.children.map(plain).join("");
   }
@@ -201,6 +238,7 @@ function blocks(tokens: readonly Token[], depth: number): Block[] {
           t: "table",
           head: tb.header.map((c) => inline(c.tokens, depth + 1)),
           rows: tb.rows.map((r) => r.map((c) => inline(c.tokens, depth + 1))),
+          source: tb.raw.trimEnd(),
         });
         break;
       }
@@ -220,6 +258,7 @@ function blocks(tokens: readonly Token[], depth: number): Block[] {
 /** Parses markdown into safe nodes. Never throws: a parser failure yields the raw text. */
 export function renderMarkdown(source: string): Block[] {
   const capped = source.length > MAX_MARKDOWN_CHARS ? source.slice(0, MAX_MARKDOWN_CHARS) : source;
+  imagesLeft = MAX_IMAGES;
   try {
     const out = blocks(lexer(capped, { gfm: true, breaks: false }), 0);
     if (source.length > MAX_MARKDOWN_CHARS) {

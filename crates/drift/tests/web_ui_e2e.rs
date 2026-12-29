@@ -1504,10 +1504,14 @@ browser_test!(a_lost_connection_goes_on_from_the_break_without_moving_the_reader
 
 // The picture is the rendered message, drawn under the page's own content security policy.
 browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
-    let reply = "## Result\\n\\nIt is **done**, see `main.rs`.\\n\\n| name | value |\\n| --- | --- |\\n| a | 1 |\\n\\n```rust\\nfn main() { println!(\\\"a fairly long line that would scroll sideways in the page if the block were narrow enough {}\\\", 1); }\\n```\\n\\n- one\\n- two";
+    let reply = "## Result\\n\\nIt is **done**, see `main.rs`.\\n\\n| name | value |\\n| --- | --- |\\n| a | 1 |\\n\\n![a red dot](out/dot%20one.svg) ![gone](../secret.png) ![far](https://tracker.invalid/x.png)\\n\\n```rust\\nfn main() { println!(\\\"a fairly long line that would scroll sideways in the page if the block were narrow enough {}\\\", 1); }\\n```\\n\\n- one\\n- two";
     let reply = reply.replace("\\n", "\n").replace("\\\"", "\"");
     let r = rig(&reply, &[]).await;
     let url = format!("http://{}/app", r.addr);
+    // Its size is its own, so that the page and the picture must have loaded it to have its colour.
+    let dot = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120"><rect width="300" height="120" fill="rgb(250,0,10)"/></svg>"#;
+    std::fs::create_dir_all(r._home.path().join("out")).unwrap();
+    std::fs::write(r._home.path().join("out/dot one.svg"), dot).unwrap();
     let folder = r._home.path().canonicalize().unwrap().display().to_string();
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
@@ -1526,25 +1530,23 @@ browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
         wait_for(&tab, "a new session", "!!document.querySelector('textarea:not([disabled])')");
         type_and_send(&tab, "show me");
         wait_for(&tab, "the code block", "!!document.querySelector('.md .code-block .code-actions')");
+        wait_for(&tab, "the picture of the project", "document.querySelector('.md img.msg-image')?.naturalWidth === 300");
+        assert_eq!(js(&tab, "document.querySelectorAll('.md img').length"), json!(1));
+        assert_eq!(js(&tab, "document.querySelector('.md a')?.href"), json!("https://tracker.invalid/x.png"));
+        wait_for(&tab, "the missing one to be said so", "document.querySelector('.msg-image-missing')?.textContent.startsWith('[image: gone')");
+        js(&tab, "navigator.clipboard.writeText = async (text) => { window.__text = text; }");
+        js(&tab, "document.querySelector('.table-actions [aria-label=\"Copy\"]').click()");
+        wait_for(&tab, "the table's text", "window.__text === '| name | value |\\n| --- | --- |\\n| a | 1 |'");
         js(
             &tab,
             "navigator.clipboard.write = async (items) => { const b = await items[0].getType('image/png'); \
              window.__png = await new Promise((done) => { const f = new FileReader(); f.onload = () => done(f.result); f.readAsDataURL(b); }); }",
         );
-        for (name, buttons) in [("message", ".msg.assistant .msg-actions"), ("code", ".code-actions")] {
+        for (name, buttons) in [("message", ".msg.assistant .msg-actions"), ("code", ".code-actions"), ("table", ".table-actions")] {
             js(&tab, "window.__png = ''");
             js(&tab, &format!("document.querySelector('{buttons} [aria-label=\"Copy as PNG\"]').click()"));
             wait_for(&tab, "the picture", "window.__png");
             let data = js(&tab, "window.__png").as_str().unwrap().to_string();
-            // The corner is the dark page's background: the style rules and the theme were applied.
-            js(
-                &tab,
-                "window.__corner = ''; const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); const p = x.getImageData(2, 2, 1, 1).data; window.__corner = [i.width, p[0] + p[1] + p[2], p[3]].join(); }; i.src = window.__png",
-            );
-            wait_for(&tab, "the corner pixel", "window.__corner");
-            let corner = js(&tab, "window.__corner").as_str().unwrap().to_string();
-            let parts: Vec<u32> = corner.split(',').map(|p| p.parse().unwrap()).collect();
-            assert!(parts[0] >= 760 && parts[1] < 200 && parts[2] == 255, "{name}: {corner}");
             if let Some(dir) = std::env::var_os("DRIFT_TEST_SHOTS") {
                 use base64::Engine;
                 let png = base64::engine::general_purpose::STANDARD
@@ -1552,6 +1554,16 @@ browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
                     .unwrap();
                 std::fs::write(PathBuf::from(dir).join(format!("{name}.png")), png).unwrap();
             }
+            // The corner is the dark page's background: the style rules and the theme were applied.
+            js(
+                &tab,
+                "window.__corner = ''; { const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); const p = x.getImageData(2, 2, 1, 1).data; const all = x.getImageData(0, 0, c.width, c.height).data; let red = 0; for (let n = 0; n < all.length; n += 4) if (all[n] > 240 && all[n + 1] < 10 && all[n + 2] < 20) red++; window.__corner = [i.width, p[0] + p[1] + p[2], p[3], red].join(); }; i.src = window.__png; }",
+            );
+            wait_for(&tab, "the corner pixel", "window.__corner");
+            let corner = js(&tab, "window.__corner").as_str().unwrap().to_string();
+            let parts: Vec<u32> = corner.split(',').map(|p| p.parse().unwrap()).collect();
+            assert!(parts[0] >= 760 && parts[1] < 200 && parts[2] == 255, "{name}: {corner}");
+            assert_eq!(parts[3] > 10_000, name == "message", "{name}: the dot: {corner}");
         }
     })
     .await
