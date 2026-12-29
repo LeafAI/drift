@@ -1447,3 +1447,54 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     .await;
     assert_eq!(stale["error"]["data"]["code"], "conflict");
 }
+
+/// The real ssh, through `web.forward.proxy`. A tunnel that outlives drift keeps the remote port from
+/// the drift that is started next.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_tunnel_goes_through_its_proxy_and_ends_with_drift() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(path) = std::env::var("PATH") else { return };
+    let Some(ssh) = std::env::split_paths(&path).map(|d| d.join("ssh")).find(|p| p.is_file())
+    else {
+        return;
+    };
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home = TempDir::new().unwrap();
+    let hash = hash_with_cli("alice-pw").await;
+    let forward = format!(
+        "  forward:\n    enabled: true\n    host: relay.invalid\n    remote_port: 1\n    proxy: http://{}\n",
+        proxy.local_addr().unwrap()
+    );
+    write_config(home.path(), &[("alice", &hash)], &forward);
+    // The configuration of whoever runs the test stays out of it, and the test learns the process.
+    let bin = home.path().join("bin");
+    let pid_file = home.path().join("ssh.pid");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho $$ > '{}'\nexec '{}' -F /dev/null \"$@\"\n",
+        pid_file.display(),
+        ssh.display()
+    );
+    std::fs::write(bin.join("ssh"), script).unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{path}", bin.display());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut server = spawn_with_env(home.path(), &addr, &[("PATH", &path)]);
+
+    let (mut asked, _) = timeout(IO_TIMEOUT, proxy.accept()).await.expect("no proxy used").unwrap();
+    let mut head = [0; 29];
+    timeout(IO_TIMEOUT, asked.read_exact(&mut head)).await.unwrap().unwrap();
+    assert_eq!(&head, b"CONNECT relay.invalid:22 HTTP");
+    // Not answered: ssh waits, as it does with a tunnel that is up.
+    wait_ready(&addr).await;
+    let ssh: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SAFETY: plain system calls; the server is this test's own child and has not been waited for.
+    unsafe {
+        assert_eq!(libc::kill(ssh, 0), 0, "ssh is running");
+        libc::kill(server.id().unwrap() as i32, libc::SIGTERM);
+    }
+    timeout(IO_TIMEOUT, server.wait()).await.expect("drift stops").unwrap();
+    // SAFETY: as above; signal 0 only asks whether the process is there.
+    assert_ne!(unsafe { libc::kill(ssh, 0) }, 0, "ssh outlived drift");
+}
