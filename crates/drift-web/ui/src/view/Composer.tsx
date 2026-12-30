@@ -1,4 +1,5 @@
 import { readAttachment, validateAttachmentList, noAttachments, MAX_ATTACHMENTS, type Attachment, type AttachmentCapabilities } from "../lib/attachments";
+import { AttachmentChip } from "./AttachmentChip";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
@@ -234,10 +235,8 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
       {attachments.length > 0 && <div className="attachment-list" aria-label="Selected attachments">
-        {attachments.map((file, i) => <span className="attachment-chip" key={i}>
-          <span>{file.name}</span><button type="button" aria-label={"Remove " + file.name}
-            disabled={readingFiles} onClick={() => setAttachments(list => list.filter((_, n) => n !== i))}>×</button>
-        </span>)}
+        {attachments.map((file, i) => <AttachmentChip key={i} file={file} disabled={readingFiles}
+          onRemove={() => setAttachments(list => list.filter((_, n) => n !== i))} />)}
       </div>}
       {attachmentError && <div className="attachment-error" role="alert">{attachmentError}</div>}
       <div ref={boxRef} className={`composer-box${expanded ? " expanded" : ""}`}>

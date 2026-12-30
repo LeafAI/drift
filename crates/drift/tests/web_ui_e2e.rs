@@ -1518,6 +1518,36 @@ browser_test!(a_lost_connection_goes_on_from_the_break_without_moving_the_reader
 });
 
 // The picture is the rendered message, drawn under the page's own content security policy.
+// A pasted picture is shown before it is sent, under the page's own content security policy.
+browser_test!(a_pasted_picture_is_shown_as_a_thumbnail, |chrome| {
+    let r = rig("ok", &[]).await;
+    let url = format!("http://{}/app", r.addr);
+    let folder = r._home.path().canonicalize().unwrap().display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the app to mount", "!!document.querySelector('button.new')");
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        tab.wait_for_element(".project-folder-form input[type=text]").unwrap().click().unwrap();
+        tab.type_str(&folder).unwrap();
+        wait_for(&tab, "the folder to be accepted", "!!document.querySelector('.project-folder-form button.primary:not([disabled])')");
+        tab.wait_for_element(".project-folder-form button.primary").unwrap().click().unwrap();
+        wait_for(&tab, "the attach button", "!!document.querySelector('textarea:not([disabled])') && !!document.querySelector('.attachment-add:not([disabled])')");
+        js(&tab, "{ const c = document.createElement('canvas'); c.width = 300; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(250,0,10)'; x.fillRect(0, 0, 300, 120); c.toBlob((b) => { const d = new DataTransfer(); d.items.add(new File([b], 'image.png', { type: 'image/png' })); document.querySelector('textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }); }");
+        wait_for(&tab, "the thumbnail", "document.querySelector('.attachment-chip img.attachment-thumb')?.naturalWidth === 300");
+        assert_eq!(js(&tab, "document.querySelector('.attachment-thumb').getBoundingClientRect().height"), json!(48));
+        if let Some(dir) = std::env::var_os("DRIFT_TEST_SHOTS") {
+            let png = tab.capture_screenshot(headless_chrome::protocol::cdp::Page::CaptureScreenshotFormatOption::Png, None, None, true).unwrap();
+            std::fs::write(PathBuf::from(dir).join("composer.png"), png).unwrap();
+        }
+        js(&tab, "document.querySelector('.attachment-chip button').click()");
+        wait_for(&tab, "it to be gone", "!document.querySelector('.attachment-chip')");
+    })
+    .await
+    .unwrap();
+});
+
 browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
     let reply = "## Result\\n\\nIt is **done**, see `main.rs`.\\n\\n| name | value |\\n| --- | --- |\\n| a | 1 |\\n\\n![a red dot](out/dot%20one.svg) ![gone](../secret.png) ![far](https://tracker.invalid/x.png)\\n\\n```rust\\nfn main() { println!(\\\"a fairly long line that would scroll sideways in the page if the block were narrow enough {}\\\", 1); }\\n```\\n\\n- one\\n- two";
     let reply = reply.replace("\\n", "\n").replace("\\\"", "\"");
