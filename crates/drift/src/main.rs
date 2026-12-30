@@ -47,6 +47,7 @@ mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod projects;
+pub(crate) mod prompt_mode;
 mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::prompt_mode::PromptMode;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::client::proxy::matcher::Matcher;
 use serde_json::{Value, json};
@@ -559,7 +560,7 @@ async fn login(
     session_cookie(header).ok_or_else(|| "authentication failed".to_string())
 }
 
-fn drift_dir() -> Result<PathBuf, String> {
+pub(crate) fn drift_dir() -> Result<PathBuf, String> {
     dirs::home_dir()
         .map(|home| home.join(".drift"))
         .ok_or_else(|| "HOME directory not found".to_string())
@@ -886,24 +887,6 @@ fn session_args(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn prompt_args(args: &Value, depth: u32) -> Result<Value, String> {
-    check_fields(args, &["agent_key", "session_id", "prompt", "notify"])?;
-    let agent_key = required_arg(args, "agent_key")?;
-    let session_id = required_arg(args, "session_id")?;
-    let prompt = required_arg(args, "prompt")?;
-    let notify = args
-        .get("notify")
-        .map(|v| v.as_bool().ok_or("notify must be boolean"))
-        .transpose()?
-        .unwrap_or(true);
-    if depth > 0 && !notify {
-        return Err("peer-origin turns require notify=true".into());
-    }
-    Ok(
-        json!({"agent_key":agent_key,"session_id":session_id,"action":"prompt","prompt":prompt,"notify":notify}),
-    )
-}
-
 pub async fn agent_session(args: &Value) -> Result<Value, String> {
     agent_session_at(&drift_dir()?, args).await
 }
@@ -913,13 +896,27 @@ async fn agent_session_at(dir: &Path, args: &Value) -> Result<Value, String> {
     talk_at(dir, args).await
 }
 
-pub async fn agent_prompt(args: &Value, depth: u32) -> Result<Value, String> {
-    agent_prompt_at(&drift_dir()?, args, depth).await
+/// A checked `agent_prompt` call: its mode, and what [`talk`] takes to carry it out.
+pub(crate) fn prompt_call(args: &Value, depth: u32) -> Result<(PromptMode, Value), String> {
+    let mode = PromptMode::parse(args, depth)?;
+    check_fields(args, &["agent_key", "session_id", "prompt", "mode"])?;
+    let agent_key = required_arg(args, "agent_key")?;
+    let session_id = required_arg(args, "session_id")?;
+    let prompt = required_arg(args, "prompt")?;
+    let call = json!({"agent_key":agent_key,"session_id":session_id,"action":"prompt",
+        "prompt":prompt,"notify":mode == PromptMode::Notify});
+    Ok((mode, call))
 }
 
-async fn agent_prompt_at(dir: &Path, args: &Value, depth: u32) -> Result<Value, String> {
-    let args = prompt_args(args, depth)?;
-    talk_at(dir, &args).await
+/// Attaches to the session a call is for, so that a peer or a session that cannot be reached is
+/// said at once, not only when a reply is due.
+pub(crate) async fn reach(dir: &Path, call: &Value) -> Result<(), String> {
+    let key = required_arg(call, "agent_key")?;
+    let id = required_arg(call, "session_id")?;
+    let client = live_peer(dir, key).ok_or("peer is disconnected; call agent_open first")?;
+    let lock = client.session_lock(id);
+    let _guard = lock.lock().await;
+    ensure_attached(&client, id).await
 }
 
 /// Compatibility dispatcher used internally by /peer and interactive chat.
@@ -1371,6 +1368,10 @@ async fn oauth_dial(
 
 #[cfg(test)]
 mod tests {
+    async fn send_call(dir: &Path, args: &Value, depth: u32) -> Result<Value, String> {
+        let (_, call) = prompt_call(args, depth)?;
+        talk_at(dir, &call).await
+    }
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1672,19 +1673,19 @@ mod tests {
             assert!(session_args(&args).is_err(), "{args}");
         }
         let valid = json!({"agent_key":"a1","session_id":"s","prompt":"hello"});
-        assert_eq!(prompt_args(&valid, 0).unwrap()["notify"], true);
-        assert_eq!(prompt_args(&valid, 1).unwrap()["notify"], true);
+        assert_eq!(prompt_call(&valid, 0).unwrap().0, PromptMode::Async);
+        assert_eq!(prompt_call(&valid, 1).unwrap().0, PromptMode::Notify);
         let mut sync = valid.clone();
-        sync["notify"] = json!(false);
-        assert_eq!(prompt_args(&sync, 0).unwrap()["notify"], false);
-        assert!(prompt_args(&sync, 1).unwrap_err().contains("peer-origin"));
+        sync["mode"] = json!("sync");
+        assert_eq!(prompt_call(&sync, 0).unwrap().0, PromptMode::Sync);
+        assert!(prompt_call(&sync, 1).unwrap_err().contains("peer-origin"));
         for args in [
             json!({"agent_key":"a1","session_id":"s"}),
             json!({"agent_key":"a1","session_id":"s","prompt":"  "}),
             json!({"agent_key":"a1","session_id":"s","prompt":"hello","action":"delete"}),
             json!({"agent_key":"a1","session_id":"s","prompt":"hello","notify":"true"}),
         ] {
-            assert!(prompt_args(&args, 0).is_err(), "{args}");
+            assert!(prompt_call(&args, 0).is_err(), "{args}");
         }
     }
 
@@ -1761,15 +1762,15 @@ mod tests {
             agent_session_at(dir.path(), &json!({"agent_key":key,"action":"list"})).await.unwrap();
         assert_eq!(list["sessions"][0]["sessionId"], "s");
         let args = json!({"agent_key":key,"session_id":"s","prompt":"review"});
-        let result = agent_prompt_at(dir.path(), &args, 1).await.unwrap();
+        let result = send_call(dir.path(), &args, 1).await.unwrap();
         assert_eq!(result["status"], "accepted");
         assert_eq!(result["request_id"], "p1");
         assert_eq!(result["session_id"], "s");
         assert!(result.get("text").is_none());
         let mut sync = args.clone();
-        sync["notify"] = json!(false);
-        assert!(agent_prompt_at(dir.path(), &sync, 1).await.is_err());
-        let result = agent_prompt_at(dir.path(), &sync, 0).await.unwrap();
+        sync["mode"] = json!("sync");
+        assert!(send_call(dir.path(), &sync, 1).await.is_err());
+        let result = send_call(dir.path(), &sync, 0).await.unwrap();
         assert_eq!(result["status"], "completed");
         assert_eq!(result["text"], "reply");
         let abort = agent_session_at(
@@ -1877,30 +1878,52 @@ mod tests {
             call(json!({"action":"attach","session_id":"stored"})).await.unwrap_err(),
             "session is not active or not accessible"
         );
-        let args = json!({"agent_key":key,"session_id":"active","prompt":"hello"});
+        // A peer without queues cannot take a prompt and leave it at that.
+        let args = json!({"agent_key":key,"session_id":"active","prompt":"hello","mode":"notify"});
         assert!(
-            agent_prompt_at(dir.path(), &args, 0)
+            send_call(dir.path(), &args, 0)
                 .await
                 .unwrap_err()
                 .contains("does not support acknowledged prompt queues")
         );
-        let result = agent_prompt_at(
+        let result = send_call(
             dir.path(),
-            &json!({"agent_key":key,"session_id":"active","prompt":"hello","notify":false}),
+            &json!({"agent_key":key,"session_id":"active","prompt":"hello","mode":"sync"}),
             0,
         )
         .await
         .unwrap();
         assert_eq!(result["text"], "hello");
         assert_eq!(result["status"], "completed");
-        let result = agent_prompt_at(
+        let result = send_call(
             dir.path(),
-            &json!({"agent_key":key,"session_id":"stored","prompt":"hello","notify":false}),
+            &json!({"agent_key":key,"session_id":"stored","prompt":"hello","mode":"sync"}),
             0,
         )
         .await
         .unwrap();
         assert_eq!(result["text"], "hello");
+        // Async, the default: the call returns, and the peer's reply arrives in the conversation.
+        let (state, sender) = crate::acp_server::state_with_session(dir.path()).await;
+        let later = json!({"agent_key":key,"session_id":"stored","prompt":"hello"});
+        let accepted =
+            crate::acp_server::AcpServer::agent_prompt_at(dir.path(), &state, &sender, &later, 0)
+                .await
+                .unwrap();
+        assert_eq!(accepted["status"], "accepted");
+        let task = accepted["task_id"].as_str().unwrap();
+        let report = format!("[background task {task}] Remote session stored answered");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let data = state.session_manager.get_session(&sender).await.unwrap();
+                if format!("{:?}", data.messages).contains(&report) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         close_peer_at(dir.path(), key).unwrap();
         let calls =
             tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
@@ -1916,6 +1939,7 @@ mod tests {
                 "session/prompt",
                 "session/list",
                 "session/resume",
+                "session/prompt",
                 "session/prompt"
             ]
         );

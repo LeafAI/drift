@@ -705,3 +705,9 @@ async fn start(
 ) -> ToolResult {
     AcpServer::execute_special_tool(state, &session.id, &None, &None, None, None, tc).await
 }
+
+/// A server with one session, for tests elsewhere in the crate.
+pub(crate) async fn state_with_session(dir: &std::path::Path) -> (ServerState, DriftSessionId) {
+    let (state, session) = make_state_with_persisted_session(dir).await;
+    (state, session.id)
+}

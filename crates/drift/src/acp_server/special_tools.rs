@@ -1,6 +1,7 @@
 //! Tools the server answers itself instead of the registry.
 
 use super::*;
+use crate::prompt_mode::PromptMode;
 
 impl AcpServer {
     /// Parses a `plan` tool-call argument object into a `PlanOp`. Returns a
@@ -745,19 +746,16 @@ impl AcpServer {
                 let Some(prompt) = tc.arguments["prompt"].as_str() else {
                     return err_result("prompt is required".into());
                 };
-                let notify = match tc.arguments.get("notify") {
-                    None => true,
-                    Some(v) => match v.as_bool() {
-                        Some(v) => v,
-                        None => return err_result("notify must be boolean".into()),
-                    },
-                };
                 if target == session_id.0 {
                     return err_result(
                         "cannot prompt the current session; use schedule_wakeup".into(),
                     );
                 }
                 let depth = crate::agent_conn::session_depth(&session_id.0);
+                let mode = match PromptMode::parse(&tc.arguments, depth) {
+                    Ok(mode) => mode,
+                    Err(e) => return err_result(e),
+                };
                 if !Self::local_prompt_access(state, &session_id.0, target, depth)
                     || !state
                         .session_manager
@@ -766,18 +764,20 @@ impl AcpServer {
                 {
                     return err_result("session not found or not accessible".into());
                 }
-                // A synchronous cross-process wait may depend on this process;
-                // peer-origin turns must not create new synchronous waits.
-                if depth > 0 && !notify {
-                    return err_result("peer-origin turns require notify=true".into());
-                }
-                let _wait = if notify {
-                    None
-                } else {
-                    match state.connections.prompts.wait_edge(&session_id.0, target) {
-                        Ok(edge) => Some(edge),
-                        Err(e) => return err_result(e),
+                let _wait = match mode {
+                    PromptMode::Sync => {
+                        match state.connections.prompts.wait_edge(&session_id.0, target) {
+                            Ok(edge) => Some(edge),
+                            Err(e) => return err_result(e),
+                        }
                     }
+                    PromptMode::Async => {
+                        if let Err(e) = Self::room_for_task(state, session_id).await {
+                            return err_result(e);
+                        }
+                        None
+                    }
+                    PromptMode::Notify => None,
                 };
                 let (id, completion) = match Self::enqueue_message(
                     state.clone(),
@@ -791,13 +791,29 @@ impl AcpServer {
                     Ok(v) => v,
                     Err(e) => return err_result(e),
                 };
-                let content = if notify {
-                    serde_json::json!({"status":"accepted","request_id":id,"session_id":target})
-                } else {
-                    match completion.await {
+                let content = match mode {
+                    PromptMode::Notify => {
+                        serde_json::json!({"status":"accepted","request_id":id,"session_id":target})
+                    }
+                    PromptMode::Async => {
+                        let reply = {
+                            let id = id.clone();
+                            async move {
+                                completion.await.unwrap_or_else(|_| {
+                                    serde_json::json!({"status":"failed","request_id":id,
+                                        "error":"queued turn failed"})
+                                })
+                            }
+                        };
+                        let from = format!("Session {target}");
+                        let task = Self::await_reply(state, session_id, from, reply).await;
+                        serde_json::json!({"status":"accepted","task_id":task,"request_id":id,
+                            "session_id":target,"note":prompt_reports::LATER})
+                    }
+                    PromptMode::Sync => match completion.await {
                         Ok(v) => v,
                         Err(_) => return err_result("queued turn failed".into()),
-                    }
+                    },
                 };
                 let is_error =
                     matches!(content["status"].as_str(), Some("failed" | "rejected" | "cancelled"));
@@ -816,7 +832,7 @@ impl AcpServer {
             }
             n if n == drift_tools::AGENT_PROMPT_TOOL_NAME => {
                 let depth = crate::agent_conn::session_depth(&session_id.0);
-                match crate::agent_conn::agent_prompt(&tc.arguments, depth).await {
+                match Self::agent_prompt_tool(state, session_id, &tc.arguments, depth).await {
                     Ok(content) => {
                         let is_error = matches!(
                             content["status"].as_str(),

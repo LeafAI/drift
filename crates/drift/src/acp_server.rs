@@ -16,6 +16,7 @@ mod mcp_config;
 mod messages;
 mod prompt;
 mod prompt_content;
+mod prompt_reports;
 mod prompters;
 mod provider_calls;
 mod queue;
@@ -640,5 +641,7 @@ impl AcpServer {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::state_with_session;
 #[cfg(test)]
 pub(crate) mod tests_support;

@@ -143,6 +143,7 @@ impl AcpServer {
             let cancel = _guard.token();
             state.cancellations.lock().await.insert(session.0.clone(), cancel.clone());
             let (stream_sink, stream_handle) = Self::session_stream(&state, &session.0);
+            let asked = std::sync::OnceLock::new();
             let turn = async {
                 let ctx = Self::make_session_context(&state, &session).await;
                 state.memory.new_session(&ctx.cwd, &session.0).await;
@@ -157,6 +158,7 @@ impl AcpServer {
                 } else {
                     prompt
                 };
+                let _ = asked.set(prompt.clone());
                 state
                     .session_manager
                     .add_message(&session, Message::User(prompt.clone().into()))
@@ -232,7 +234,16 @@ impl AcpServer {
                         )
                         .await;
                     }
-                    serde_json::json!({"status":"completed","request_id":id,"stop_reason":"end_turn","text":text})
+                    // The sender gets all that was said, not only how the turn ended.
+                    let said =
+                        match (state.session_manager.get_session(&session).await, asked.get()) {
+                            (Ok(data), Some(prompt)) => {
+                                prompt_reports::said_after(&data.messages, prompt)
+                            }
+                            _ => None,
+                        };
+                    serde_json::json!({"status":"completed","request_id":id,"stop_reason":"end_turn",
+                        "text":said.unwrap_or(text)})
                 }
                 Some(Err(error)) => {
                     serde_json::json!({"status":"failed","request_id":id,"error":error.to_string()})

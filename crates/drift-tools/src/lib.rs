@@ -1069,13 +1069,13 @@ pub fn session_list_tool_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{},"additionalProperties":false})
 }
 pub fn prompt_tool_description() -> &'static str {
-    "Send a literal prompt to another accessible active session in this process. It is queued without interrupting the target. notify defaults to true and returns acceptance and a request_id immediately; false waits for the result (cyclic waits are rejected). Use session_list to discover targets. Do not target the current session; use schedule_wakeup instead."
+    "Send a literal prompt to another accessible active session in this process. It is queued without interrupting the target. mode is \"async\" by default: the call returns at once and the reply is added to this conversation when the other session finishes. \"sync\" waits for the reply in the call (cyclic waits are rejected); \"notify\" sends and asks for no reply. A turn started by another agent can only use \"notify\". Use session_list to discover targets. Do not target the current session; use schedule_wakeup instead."
 }
 pub fn prompt_tool_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{
         "session_id":{"type":"string"},
         "prompt":{"type":"string"},
-        "notify":{"type":"boolean","default":true}
+        "mode":{"type":"string","enum":["async","sync","notify"]}
     },"required":["session_id","prompt"],"additionalProperties":false})
 }
 pub fn agent_session_tool_description() -> &'static str {
@@ -1099,7 +1099,7 @@ pub fn agent_session_tool_schema() -> serde_json::Value {
 }
 
 pub fn agent_prompt_tool_description() -> &'static str {
-    "Send a literal prompt to a remote ACP session using agent_key from agent_open and session_id from agent_session. Automatically attaches an active session or resumes a persisted session; never creates one. On queue-capable Drift peers the prompt is queued without interrupting the target. notify defaults to true, which only queues the prompt and returns request_id: the peer's reply is NOT returned to you. Set notify=false whenever you need the response; the call waits until the peer finishes. Older peers require explicit notify=false. Peer-origin turns must use notify=true to avoid circular waits, so they receive no reply. Use prompt for local sessions. Never pass credentials."
+    "Send a literal prompt to a remote ACP session using agent_key from agent_open and session_id from agent_session. Automatically attaches an active session or resumes a persisted session; never creates one. On queue-capable Drift peers the prompt is queued without interrupting the target. mode is \"async\" by default: the call returns at once and the reply is added to this conversation when the peer finishes. \"sync\" waits for the reply in the call; \"notify\" sends and asks for no reply, and needs a queue-capable peer. A turn started by another agent can only use \"notify\". Use prompt for local sessions. Never pass credentials."
 }
 
 pub fn agent_prompt_tool_schema() -> serde_json::Value {
@@ -1109,7 +1109,7 @@ pub fn agent_prompt_tool_schema() -> serde_json::Value {
             "agent_key":{"type":"string"},
             "session_id":{"type":"string"},
             "prompt":{"type":"string"},
-            "notify":{"type":"boolean","default":true,"description":"True (default) only queues the prompt; the peer's reply is not returned. Set false to wait for and receive the reply. True requires a queue-capable Drift peer."}
+            "mode":{"type":"string","enum":["async","sync","notify"],"description":"async (default): the reply arrives later. sync: wait for it. notify: no reply."}
         },
         "required":["agent_key","session_id","prompt"],
         "additionalProperties":false
@@ -2322,12 +2322,12 @@ mod schema_tests {
             ])
         );
         assert!(session["properties"].get("prompt").is_none());
-        assert!(session["properties"].get("notify").is_none());
+        assert!(session["properties"].get("mode").is_none());
         assert!(prompt["properties"].get("action").is_none());
         assert_eq!(prompt["required"], serde_json::json!(["agent_key", "session_id", "prompt"]));
         assert_eq!(
-            prompt["properties"]["notify"]["default"],
-            prompt_tool_schema()["properties"]["notify"]["default"]
+            prompt["properties"]["mode"]["enum"],
+            prompt_tool_schema()["properties"]["mode"]["enum"]
         );
         assert_eq!(prompt["additionalProperties"], false);
     }
