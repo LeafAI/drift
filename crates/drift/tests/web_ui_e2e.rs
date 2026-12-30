@@ -93,7 +93,22 @@ async fn rig(reply: &str, extra_args: &[&str]) -> Rig {
                     .and_then(|m| m.last())
                     .map(|m| m["content"].to_string())
                     .unwrap_or_default();
-                let response = ResponseTemplate::new(200).set_body_json(completion(&reply));
+                let response = match reply.split_once('\u{241e}') {
+                    // Thinking is shown as it arrives: in a reply that is not streamed it is lost.
+                    Some((thought, answer)) if body["stream"] == json!(true) => {
+                        let chunk = |delta: Value, finish: Value| {
+                            let c = json!({"id":"c","object":"chat.completion.chunk","created":0,"model":"m",
+                                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                            format!("data: {c}\n\n")
+                        };
+                        let stream = chunk(json!({"reasoning_content": thought}), Value::Null)
+                            + &chunk(json!({"content": answer}), Value::Null)
+                            + &chunk(json!({}), json!("stop"))
+                            + "data: [DONE]\n\n";
+                        ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream")
+                    }
+                    _ => ResponseTemplate::new(200).set_body_json(completion(&reply)),
+                };
                 if last.contains("SLOW_PROMOTION_TEST") {
                     response.set_delay(Duration::from_secs(15))
                 } else {
@@ -1506,7 +1521,9 @@ browser_test!(a_lost_connection_goes_on_from_the_break_without_moving_the_reader
 browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
     let reply = "## Result\\n\\nIt is **done**, see `main.rs`.\\n\\n| name | value |\\n| --- | --- |\\n| a | 1 |\\n\\n![a red dot](out/dot%20one.svg) ![gone](../secret.png) ![far](https://tracker.invalid/x.png)\\n\\n```rust\\nfn main() { println!(\\\"a fairly long line that would scroll sideways in the page if the block were narrow enough {}\\\", 1); }\\n```\\n\\n- one\\n- two";
     let reply = reply.replace("\\n", "\n").replace("\\\"", "\"");
-    let r = rig(&reply, &[]).await;
+    // What is thought stands above the answer, and is not what the answer's button draws.
+    let reply = format!("Let me look.\u{241e}{reply}");
+    let r = rig(&reply, &["--stream"]).await;
     let url = format!("http://{}/app", r.addr);
     // Its size is its own, so that the page and the picture must have loaded it to have its colour.
     let dot = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120"><rect width="300" height="120" fill="rgb(250,0,10)"/></svg>"#;
@@ -1529,6 +1546,7 @@ browser_test!(copy_as_png_draws_what_the_page_shows, |chrome| {
         tab.wait_for_element(".project-folder-form button.primary").unwrap().click().unwrap();
         wait_for(&tab, "a new session", "!!document.querySelector('textarea:not([disabled])')");
         type_and_send(&tab, "show me");
+        wait_for(&tab, "the thought", "!!document.querySelector('.msg.assistant > .thought + .md')");
         wait_for(&tab, "the code block", "!!document.querySelector('.md .code-block .code-actions')");
         wait_for(&tab, "the picture of the project", "document.querySelector('.md img.msg-image')?.naturalWidth === 300");
         assert_eq!(js(&tab, "document.querySelectorAll('.md img').length"), json!(1));
