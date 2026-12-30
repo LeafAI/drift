@@ -152,15 +152,26 @@ already attached connection is not duplicated.
 Use the same messaging arguments as the local prompt tool, plus agent_key:
 
 ```json
-{"agent_key":"a1","session_id":"SID","prompt":"Review the implementation.","notify":true}
+{"agent_key":"a1","session_id":"SID","prompt":"Review the implementation.","mode":"async"}
 ```
 
-The default is notify=true, just like prompt. Omit notify to get an
-acknowledged queue acceptance and request_id; the peer's reply is not returned to
-the caller. Pass false whenever you need the response.
-For a standard ACP peer that does not advertise Drift's queue extension,
-use explicit notify=false; asynchronous acceptance is not simulated.
-Peer-origin turns may only use notify=true.
+`mode` works as it does for the local prompt tool:
+
+| `mode` | The call returns | The reply |
+|---|---|---|
+| `async` (default) | at once, with a `task_id` | is added to this conversation when it arrives, and wakes the agent |
+| `sync` | when the peer finishes | is the call's result |
+| `notify` | at once, with a `request_id` | is not returned |
+
+A pending `async` reply is a background task: it is listed by `/task`, counts
+against the task limit, and `task_stop` stops waiting for it without stopping
+the remote turn. It does not survive a restart of the sender. The reply is marked
+as another agent's words, and a very long one is cut.
+
+For a standard ACP peer that does not advertise Drift's queue extension, use
+`async` or `sync`; `notify` is refused. A turn that another agent started can
+only use `notify`, which is also its default, so that agents cannot wait for
+each other or keep waking each other.
 
 The client attaches an active remote session when the extension
 is advertised, otherwise resumes an existing session. A persisted but
@@ -347,19 +358,18 @@ process-local and is not persisted across restart.
   one pending request, and /queue clear discards the pending queue.
 - /prompt SID MESSAGE queues a literal message to another accessible active
   local session. The model can use session_list to discover such sessions
-  and prompt to communicate with them. prompt defaults to notify=true;
-  notify=false waits for the correlated result. Synchronous wait cycles
+  and prompt to communicate with them. prompt takes mode: async (default),
+  sync or notify, as described under agent_prompt. Synchronous wait cycles
   and self-targets are rejected. Local tools enforce the same owner; peer
   originated turns also require the target to be shared.
-- agent_prompt defaults to notify=true for acknowledged delivery without
-  waiting. Explicit notify=false waits for the response. /peer a1 send SID
+- agent_prompt takes the same mode. /peer a1 send SID
   --notify MESSAGE is its asynchronous terminal equivalent; human sends
   without --notify remain synchronous. A queue-capable peer advertises
   cc.leafai/sessionQueue version 1, and accepts the
   _cc.leafai/session/enqueue RPC with sessionId, prompt and notify. Acknowledged
   messages survive a sender disconnect; acceptance is not completion.
   Older peers without the capability retain synchronous ACP session/prompt,
-  and reject notify=true rather than simulating reliable acceptance.
+  and reject mode notify rather than simulating reliable acceptance.
 - The web composer always sends an ordinary prompt. Pending messages submitted
   by that browser connection have a lightning action that promotes the same
   ticket to the queue head and aborts the active turn atomically. The capability
@@ -382,8 +392,7 @@ The former mixed-purpose model tool agent_talk has been replaced, not
 advertised as an alias. Replace management calls with agent_session and an
 explicit action (use abort in place of cancel). Replace messaging calls
 with agent_prompt, removing the action field. If a caller depended on
-synchronous completion, set notify=false explicitly; the new default is
-asynchronous. Update saved tool allowlists to name agent_session and/or
+synchronous completion, set mode to sync; the default is async. Update saved tool allowlists to name agent_session and/or
 agent_prompt according to the required capabilities. The human-facing
 /peer command syntax and ACP wire methods are unchanged.
 

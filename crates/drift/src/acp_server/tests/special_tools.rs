@@ -192,10 +192,10 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
     assert!(!list.is_error);
     assert_eq!(list.content["sessions"].as_array().unwrap().len(), 2);
     assert!(!list.content.to_string().contains(&foreign.id.0));
-    let call = |id: &str, text: &str, notify: bool| ToolCall {
+    let call = |id: &str, text: &str, mode: &str| ToolCall {
         id: Some("message".into()),
         name: "prompt".into(),
-        arguments: serde_json::json!({"session_id":id,"prompt":text,"notify":notify}),
+        arguments: serde_json::json!({"session_id":id,"prompt":text,"mode":mode}),
     };
     let refused = AcpServer::execute_special_tool(
         &state,
@@ -204,7 +204,7 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
         &None,
         None,
         None,
-        &call(&foreign.id.0, "forbidden", true),
+        &call(&foreign.id.0, "forbidden", "notify"),
     )
     .await;
     assert!(refused.is_error);
@@ -215,7 +215,7 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
         &None,
         None,
         None,
-        &call(&source.id.0, "self", false),
+        &call(&source.id.0, "self", "sync"),
     )
     .await;
     assert!(self_call.is_error);
@@ -230,7 +230,7 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
             &None,
             None,
             None,
-            &call(&target.id.0, "test notification", true),
+            &call(&target.id.0, "test notification", "notify"),
         ),
     )
     .await
@@ -263,7 +263,7 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
             &None,
             None,
             None,
-            &call(&target.id.0, "test synchronous", false),
+            &call(&target.id.0, "test synchronous", "sync"),
         ),
     )
     .await
@@ -279,8 +279,100 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
         &None,
         None,
         None,
-        &call(&target.id.0, "private target", true),
+        &call(&target.id.0, "private target", "notify"),
     )
     .await;
     assert!(blocked.is_error);
+}
+
+#[tokio::test]
+async fn an_async_prompt_brings_the_reply_back_and_can_be_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, source) = make_state_with_persisted_session(dir.path()).await;
+    let target = state.session_manager.create_session("Target".into()).await;
+    let alice = ConnectionEpoch::new(ConnectionMeta::new(Some("alice".into())));
+    state.connections.claim(&source.id.0, &alice);
+    state.connections.claim(&target.id.0, &alice);
+    // The target's reply, then whatever the woken sender says.
+    let reply = |text: &str| GenerateResponse {
+        text: text.into(),
+        is_finished: true,
+        ..Default::default()
+    };
+    state.provider = Arc::new(Mutex::new(MockProvider::new(vec![
+        GenerateResponse {
+            text: "FIRST_I_LOOK".into(),
+            tool_calls: vec![ToolCall {
+                id: Some("look".into()),
+                name: "session_list".into(),
+                arguments: serde_json::json!({}),
+            }],
+            ..Default::default()
+        },
+        reply("REMOTE_REPORT"),
+        reply("SENDER_WOKE"),
+    ])));
+    let call = |name: &str, arguments: serde_json::Value| ToolCall {
+        id: Some("call".into()),
+        name: name.into(),
+        arguments,
+    };
+    let ask = serde_json::json!({"session_id":target.id.0,"prompt":"how is it going"});
+    let send = call("prompt", ask.clone());
+    let lock = state.session_manager.turn_guard(&target.id).await;
+    let guard = lock.lock().await;
+    let run = |tc: ToolCall| {
+        let (state, id) = (state.clone(), source.id.clone());
+        async move {
+            let run = AcpServer::execute_special_tool(&state, &id, &None, &None, None, None, &tc);
+            tokio::time::timeout(Duration::from_secs(2), run).await.unwrap()
+        }
+    };
+    // The target is busy, and the sender is not held up by that.
+    let accepted = run(send.clone()).await;
+    assert!(!accepted.is_error, "{:?}", accepted.content);
+    assert_eq!(accepted.content["status"], "accepted");
+    let task = accepted.content["task_id"].as_str().unwrap().to_string();
+    let tasks = state.session_manager.list_background_tasks(&source.id).await;
+    assert!(tasks.iter().any(|t| t.id == task && t.description.contains(&target.id.0)));
+    drop(guard);
+    let seen = |what: &'static str| {
+        let (state, id) = (state.clone(), source.id.clone());
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let data = state.session_manager.get_session(&id).await.unwrap();
+                    if format!("{:?}", data.messages).contains(what) {
+                        break format!("{:?}", data.messages);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let said = seen("SENDER_WOKE").await;
+    assert!(said.contains("not by the user"), "{said}");
+    // All that the target said, once, and not only how it ended.
+    assert!(said.contains("FIRST_I_LOOK\\n\\nREMOTE_REPORT"), "{said}");
+
+    // Stopped waiting: the other session still gets the prompt, and nothing comes back.
+    let guard = lock.lock().await;
+    let second = run(send).await;
+    assert!(!second.is_error, "{:?}", second.content);
+    let task = second.content["task_id"].as_str().expect(&second.content.to_string()).to_string();
+    let stopped = run(call("task_stop", serde_json::json!({"task_id":task}))).await;
+    assert!(!stopped.is_error, "{:?}", stopped.content);
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.connections.prompts.len(&target.id.0) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let data = state.session_manager.get_session(&source.id).await.unwrap();
+    assert!(!format!("{:?}", data.messages).contains(&format!("[background task {task}]")));
 }
