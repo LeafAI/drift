@@ -41,6 +41,8 @@ function card(element: Element, label: string): HTMLElement {
   title.textContent = label;
   const copy = element.cloneNode(true) as Element;
   copy.querySelectorAll(".msg-actions, .code-actions, .table-actions").forEach((n) => n.remove());
+  // What is drawn may itself be folded, such as a thought.
+  if (copy.matches("details")) copy.setAttribute("open", "");
   copy.querySelectorAll("details").forEach((d) => d.setAttribute("open", ""));
   // A part of an answer, such as a code block, keeps the styles that its container gives it.
   const answer = element.parentElement?.closest(".md");

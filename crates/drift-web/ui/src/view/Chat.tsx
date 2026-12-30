@@ -102,8 +102,12 @@ function MessageTime({ at }: { at: number }) {
 
 function MessageActions({ text, role, at }: { text: string; role: "user" | "assistant"; at?: number | undefined }) {
   const actions = useRef<HTMLDivElement>(null);
-  // What is shown of the message: its bubble, or the answer, or else the thought.
-  const target = () => actions.current?.parentElement?.querySelector(":scope > .bubble, :scope > .md, :scope > .thought");
+  // What is shown of the message: its bubble, or the answer, or else the thought. One at a time: a list
+  // of selectors finds what stands first in the page, and the thought stands above the answer.
+  const target = () => {
+    const message = actions.current?.parentElement;
+    return [".bubble", ".md", ".thought"].map((part) => message?.querySelector(`:scope > ${part}`)).find(Boolean);
+  };
   return (
     <div className="msg-actions" ref={actions}>
       {at !== undefined && role === "assistant" && <MessageTime at={at} />}
