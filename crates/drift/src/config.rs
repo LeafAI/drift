@@ -51,6 +51,9 @@ pub(crate) struct ConfigSource {
     last_good: std::sync::Mutex<Option<std::sync::Arc<DriftConfig>>>,
 }
 
+/// The most characters of a provider's `use_for` that a model is shown.
+const MAX_USE_FOR: usize = 200;
+
 /// `tools:` in config.yaml.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -763,6 +766,11 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub fallback_model: Option<String>,
 
+    /// What work this provider is meant for, in a few words. The `delegate` tool lists the
+    /// providers that say so, which is how a model learns that it can hand work to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_for: Option<String>,
+
     /// Whether this provider's "thinking mode" requires every replayed
     /// assistant message to carry a `reasoning_content` field, even an empty
     /// one, rather than omitting it on a turn that produced no reasoning.
@@ -1124,6 +1132,24 @@ impl DriftConfig {
             }
         }
         last_good.clone().unwrap_or_else(|| self.clone())
+    }
+
+    /// The providers that say what they are for: name, model and purpose, by name. The order is
+    /// fixed because the list is part of every request, and a change would cost its cached prefix.
+    pub(crate) fn providers_with_a_use(&self) -> Vec<(&str, &str, String)> {
+        let mut found: Vec<_> = self
+            .providers
+            .iter()
+            .filter_map(|(name, provider)| {
+                let purpose = provider.use_for.as_deref()?;
+                let purpose = purpose.split_whitespace().collect::<Vec<_>>().join(" ");
+                let purpose: String = purpose.chars().take(MAX_USE_FOR).collect();
+                (!purpose.is_empty())
+                    .then(|| (name.as_str(), provider.model.as_deref().unwrap_or(name), purpose))
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     /// Resolves `config.yaml`'s `path` setting against the current process
@@ -1608,6 +1634,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_providers_with_a_purpose_are_listed_in_a_fixed_order() {
+        let yaml = "providers:\n  z: {model: big, use_for: 'design,  security review'}\n  \
+                    a: {use_for: logs}\n  plain: {model: m}\n  blank: {model: m, use_for: ' '}\n";
+        let config: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            config.providers_with_a_use(),
+            [("a", "a", "logs".to_string()), ("z", "big", "design, security review".to_string())]
+        );
+    }
 
     fn parse(yaml: &str) -> DriftConfig {
         serde_yaml::from_str(yaml).unwrap()

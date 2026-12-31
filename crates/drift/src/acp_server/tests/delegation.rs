@@ -640,3 +640,16 @@ async fn delegate_inherits_the_sessions_own_provider() {
     assert!(Arc::ptr_eq(&AcpServer::effective_provider(&state, &sub).await, &own));
     assert_eq!(state.provider_overrides.lock().await[&sub.0].model, "big");
 }
+
+#[test]
+fn delegate_names_the_providers_that_have_a_purpose() {
+    let config = |yaml: &str| serde_yaml::from_str::<crate::config::DriftConfig>(yaml).unwrap();
+    let plain = AcpServer::delegate_description(&config("providers: {a: {model: m}}"));
+    assert_eq!(plain, drift_tools::delegate_tool_description());
+    let listed = AcpServer::delegate_description(&config(
+        "providers: {a: {model: m}, opus: {model: claude-opus, use_for: security review}}",
+    ));
+    assert!(
+        listed.starts_with(&plain) && listed.ends_with("\n- opus (claude-opus): security review")
+    );
+}
