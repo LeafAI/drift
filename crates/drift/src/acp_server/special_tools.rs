@@ -519,14 +519,14 @@ impl AcpServer {
                     return err_result(format!("delegate: failed to seed sub-session prompt: {e}"));
                 }
 
-                // Only install an explicit override when `provider` was
-                // given. When omitted, the sub-session simply has no entry
-                // in `provider_overrides` at all, so `effective_provider`
-                // falls back to the server default exactly like any other
-                // session with no override -- this deliberately does NOT
-                // snapshot the *parent* session's own current override,
-                // since that's a separate, session-scoped `_cc.leafai/provider/set`
-                // concern the delegate tool has no need to duplicate.
+                // Without a `provider` the sub-session gets what this session has now. One with
+                // no override of its own uses the server's default, and so does its delegation.
+                if provider_name.is_none() {
+                    let mut overrides = state.provider_overrides.lock().await;
+                    if let Some(own) = overrides.get(&session_id.0).cloned() {
+                        overrides.insert(sub_id.0.clone(), own);
+                    }
+                }
                 if let Some(name) = &provider_name {
                     let config = match state
                         .config
