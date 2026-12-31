@@ -316,6 +316,7 @@ pub mod cancel;
 pub mod client_tools;
 pub mod code_mode_prompt;
 pub mod file_change;
+mod file_lock;
 pub mod hooks_config;
 pub mod hooks_engine;
 pub mod mcp_client;

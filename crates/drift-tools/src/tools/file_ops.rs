@@ -242,6 +242,20 @@ impl FileAppendTool {
         capture: bool,
     ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
     {
+        let path = input["path"].as_str().map(|p| resolve_path(ctx, p));
+        let run = || Self::run_alone(input, ctx, capture);
+        match path {
+            Some(path) => crate::file_lock::exclusively(&path, run),
+            None => run(),
+        }
+    }
+
+    fn run_alone(
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
@@ -652,6 +666,20 @@ impl FileEditTool {
     /// content is only read when it does, so the plain `execute` path does
     /// exactly the I/O it always did.
     fn run(
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let path = input["path"].as_str().map(|p| resolve_path(ctx, p));
+        let run = || Self::run_alone(input, ctx, capture);
+        match path {
+            Some(path) => crate::file_lock::exclusively(&path, run),
+            None => run(),
+        }
+    }
+
+    fn run_alone(
         input: &serde_json::Value,
         ctx: &SessionContext,
         capture: bool,

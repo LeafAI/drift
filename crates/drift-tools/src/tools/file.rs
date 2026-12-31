@@ -142,6 +142,20 @@ impl FileWriteTool {
         capture: bool,
     ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
     {
+        let path = input["path"].as_str().map(|p| resolve_path(ctx, p));
+        let run = || Self::run_alone(input, ctx, capture);
+        match path {
+            Some(path) => crate::file_lock::exclusively(&path, run),
+            None => run(),
+        }
+    }
+
+    fn run_alone(
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
