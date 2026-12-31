@@ -271,10 +271,18 @@ async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner()
     assert!(!result.is_error, "{:?}", result.content);
     assert_eq!(result.content["text"], "LOCAL_SYNC_REPLY");
     assert_eq!(result.content["status"], "completed");
-    let _depth = crate::agent_conn::BrotherDepthGuard::enter(&source.id.0, 1);
+    // The depth is kept by session id for the whole process, and a test that starts in the same
+    // second has a session of the same id: this one needs an id that no other test has.
+    let sender = DriftSessionId("sender-started-by-a-peer".into());
+    state
+        .session_manager
+        .create_delegation_session(&source.id, &sender.0, "Sender".to_string())
+        .await;
+    state.connections.claim(&sender.0, &alice);
+    let _depth = crate::agent_conn::BrotherDepthGuard::enter(&sender.0, 1);
     let blocked = AcpServer::execute_special_tool(
         &state,
-        &source.id,
+        &sender,
         &None,
         &None,
         None,
