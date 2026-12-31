@@ -287,6 +287,57 @@ async fn a_model_repeating_a_failing_edit_is_told_so_on_the_third_result() {
 }
 
 #[tokio::test]
+async fn a_shell_command_that_only_reads_files_gets_a_hint_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let calling = |command: &str| GenerateResponse {
+        tool_calls: vec![ToolCall {
+            name: "shell_exec".into(),
+            arguments: json!({ "command": command }),
+            id: Some("c".into()),
+        }],
+        is_finished: false,
+        ..Default::default()
+    };
+    let cat = format!("cat '{}'", file.display());
+    let provider = QueueProvider {
+        results: std::sync::Mutex::new(
+            [
+                Ok(calling("echo hi")),
+                Ok(calling(&cat)),
+                Ok(calling(&cat)),
+                Ok(text_only_response("done")),
+            ]
+            .into(),
+        ),
+    };
+    let mut registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+    registry.set_permissions(drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
+    let state = make_state_with_parts(
+        Arc::new(Mutex::new(provider)),
+        Arc::new(registry),
+        Arc::new(McpClientManager::new()),
+    );
+    let sid = session_with_user_message(&state, "read it").await;
+    AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None)
+        .await
+        .expect("turn");
+    let msgs = state.session_manager.get_messages(&sid).await.unwrap();
+    let outputs: Vec<String> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool(t) => Some(format!("{:?}", t.output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    assert!(!outputs[0].contains("drift_notice"), "{}", outputs[0]);
+    assert!(outputs[1].contains("file_read"), "{}", outputs[1]);
+    assert!(!outputs[2].contains("drift_notice"), "said once: {}", outputs[2]);
+}
+
+#[tokio::test]
 async fn refusal_and_usage_only_response_fail_without_empty_assistant_message() {
     for refused in [true, false] {
         let usage = drift_provider::TokenUsage {

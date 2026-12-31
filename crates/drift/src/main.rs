@@ -57,6 +57,7 @@ pub mod run;
 mod session_history;
 mod session_lanes;
 pub mod shell_escape;
+mod shell_hint;
 pub mod slash;
 mod ssh_proxy;
 mod stall_detector;

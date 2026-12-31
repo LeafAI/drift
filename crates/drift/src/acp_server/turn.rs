@@ -108,6 +108,7 @@ impl AcpServer {
         // edits to one file that keep failing); its notice rides on the last
         // tool result of the batch that crossed the line.
         let mut stall = crate::stall_detector::StallDetector::new();
+        let mut shell_hints = crate::shell_hint::ShellHints::default();
         let mut consecutive_timeouts: u32 = 0;
         const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
         // Consecutive HTTP 429 rejections, reset by any completed generation.
@@ -888,9 +889,24 @@ impl AcpServer {
                     })
                 })
                 .collect();
+            let shell_hint = observed
+                .iter()
+                .filter(|o| {
+                    o.name == "shell_exec"
+                        && !o.is_error
+                        && !crate::background_exec::wants_background(o.name, o.arguments)
+                })
+                .filter_map(|o| {
+                    shell_hints.observe(o.arguments["command"].as_str()?, |tool| {
+                        state.tool_registry.get(tool).is_some()
+                            && Self::policy_refusal(&state, tool).is_none()
+                    })
+                })
+                .reduce(|_, latest| latest);
             let notices: Vec<String> = [
                 stall.observe(&observed).map(|n| n.to_string()),
                 Self::new_tools_notice(&state, session_id),
+                shell_hint.map(str::to_string),
             ]
             .into_iter()
             .flatten()
