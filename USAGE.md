@@ -510,8 +510,19 @@ message that names the fix. The workspace id becomes part of a host name, so any
 digits and `-` is refused (it would otherwise send the key to another host). An explicit `base_url`
 wins over `region`, so a proxy or private endpoint still works.
 
-Two options work on any provider, not just this one:
+Three options work on any provider, not just this one:
 
+- **`use_for`** says in a few words what work the provider is meant for. The `delegate` tool lists
+  the providers that have it, so that an agent can hand such work to another model:
+
+  ```yaml
+  providers:
+    opus:  {type: anthropic, model: claude-opus-5-6,  use_for: "design choices, security review"}
+    haiku: {type: anthropic, model: claude-haiku-5-5, use_for: "reading logs, collecting facts"}
+  ```
+
+  Without a `provider`, a delegation uses the model of the session that starts it. The list is read
+  when drift starts.
 - **`extra_body`** is a map of extra JSON fields added to the top level of every request body
   (`openai`, `openai-compatible`, `aliyun`, `deepseek` and `llama`/`ollama` providers; the
   Anthropic and ChatGPT clients build their own requests and ignore it). Fields drift sets itself (`model`, `messages`, `tools`,

@@ -123,6 +123,19 @@ impl AcpServer {
         )))
     }
 
+    /// The `delegate` tool's description, with the providers that the config gives a purpose.
+    pub(super) fn delegate_description(config: &crate::config::DriftConfig) -> String {
+        let mut text = drift_tools::delegate_tool_description().to_string();
+        let providers = config.providers_with_a_use();
+        if !providers.is_empty() {
+            text.push_str(" Give `provider` when a task is what one of these is for:");
+            for (name, model, purpose) in providers {
+                text.push_str(&format!("\n- {name} ({model}): {purpose}"));
+            }
+        }
+        text
+    }
+
     pub(super) async fn build_llm_tool_list(
         state: &ServerState,
         filter: Option<&[String]>,
@@ -270,7 +283,7 @@ impl AcpServer {
                     .expect("delegate schema is valid");
             tool_list.add_tool(drift_provider::create_aisdk_tool(
                 drift_tools::DELEGATE_TOOL_NAME.to_string(),
-                drift_tools::delegate_tool_description().to_string(),
+                Self::delegate_description(&state.config),
                 delegate_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));

@@ -599,3 +599,57 @@ async fn delegation_check_unknown_id_is_a_structured_error() {
         AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc).await;
     assert!(result.is_error, "an unknown delegation id must be a structured error");
 }
+
+/// A session that was switched to another model hands that model on. It used to fall back to the
+/// server's default, while the tool said that it was inherited.
+#[tokio::test]
+async fn delegate_inherits_the_sessions_own_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, session) = make_state_with_persisted_session(dir.path()).await;
+    let start = || drift_provider::ToolCall {
+        id: Some("call-1".into()),
+        name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({ "prompt": "summarize the repo" }),
+    };
+    let run = |tc: drift_provider::ToolCall| {
+        let (state, id) = (state.clone(), session.id.clone());
+        async move {
+            let result =
+                AcpServer::execute_special_tool(&state, &id, &None, &None, None, None, &tc).await;
+            assert!(!result.is_error, "{:?}", result.content);
+            result.content["sub_session_id"].as_str().unwrap().to_string()
+        }
+    };
+    let plain = run(start()).await;
+    assert!(!state.provider_overrides.lock().await.contains_key(&plain), "the server's default");
+
+    let own = Arc::new(Mutex::new(MockProvider::new(vec![text_only_response("done")])))
+        as Arc<Mutex<dyn TextGenerator>>;
+    state.provider_overrides.lock().await.insert(
+        session.id.0.clone(),
+        SessionProviderOverride {
+            config: Arc::new(drift_provider::DriftProviderConfig::new("openai", "big")),
+            max_generations_per_turn: Some(7),
+            provider: own.clone(),
+            model: "big".to_string(),
+            api_key_suffix: None,
+            requires_reasoning_content: false,
+        },
+    );
+    let sub = DriftSessionId(run(start()).await);
+    assert!(Arc::ptr_eq(&AcpServer::effective_provider(&state, &sub).await, &own));
+    assert_eq!(state.provider_overrides.lock().await[&sub.0].model, "big");
+}
+
+#[test]
+fn delegate_names_the_providers_that_have_a_purpose() {
+    let config = |yaml: &str| serde_yaml::from_str::<crate::config::DriftConfig>(yaml).unwrap();
+    let plain = AcpServer::delegate_description(&config("providers: {a: {model: m}}"));
+    assert_eq!(plain, drift_tools::delegate_tool_description());
+    let listed = AcpServer::delegate_description(&config(
+        "providers: {a: {model: m}, opus: {model: claude-opus, use_for: security review}}",
+    ));
+    assert!(
+        listed.starts_with(&plain) && listed.ends_with("\n- opus (claude-opus): security review")
+    );
+}
